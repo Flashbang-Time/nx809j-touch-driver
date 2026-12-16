@@ -1,6 +1,9 @@
 build-arm64/
 tests/protocol_tests
 tests/protocol_tests.exe
+tests/controller_tests
+tests/gpio_tests
+tests/controller_tests.exe
 *.obj
 *.pdb
 *.sys

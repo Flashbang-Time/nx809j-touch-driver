@@ -175,7 +175,7 @@ SynaTcmGetBits(const uint8_t *report,
     if (report == NULL || value == NULL || bit_count == 0u || bit_count > 32u) {
         return SYNA_RESULT_INVALID_ARGUMENT;
     }
-    if (bit_offset > report_length * 8u ||
+    if (report_length > SIZE_MAX / 8u || bit_offset > report_length * 8u ||
         (size_t)bit_count > report_length * 8u - bit_offset) {
         return SYNA_RESULT_TRUNCATED;
     }
@@ -267,6 +267,7 @@ SynaTcmParseTouchReport(const uint8_t *config,
     size_t previous_loop_bit_offset = 0;
     uint32_t data = 0;
     uint32_t active_objects = 0;
+    uint32_t seen_ids = 0;
     uint8_t object_index = 0;
     uint8_t loop_iteration = 0;
     uint8_t loop_limit = 0;
@@ -276,7 +277,8 @@ SynaTcmParseTouchReport(const uint8_t *config,
     int result;
 
     if (config == NULL || report == NULL || frame == NULL ||
-        config_length == 0u || max_contacts == 0u ||
+        config_length == 0u || config_length > SYNA_TCM_MAX_CONFIG_SIZE ||
+        report_length > SYNA_TCM_MAX_PAYLOAD_SIZE || max_contacts == 0u ||
         max_contacts > SYNA_TCM_MAX_CONTACTS) {
         return SYNA_RESULT_INVALID_ARGUMENT;
     }
@@ -288,7 +290,7 @@ SynaTcmParseTouchReport(const uint8_t *config,
 
         switch (code) {
         case SYNA_TOUCH_END:
-            return SYNA_RESULT_OK;
+            return in_loop ? SYNA_RESULT_MALFORMED_CONFIG : SYNA_RESULT_OK;
 
         case SYNA_TOUCH_FOREACH_ACTIVE_OBJECT:
         case SYNA_TOUCH_FOREACH_OBJECT:
@@ -307,9 +309,9 @@ SynaTcmParseTouchReport(const uint8_t *config,
             in_loop = 1u;
             loop_start = config_index;
             loop_iteration = 0u;
+            seen_ids = 0u;
             loop_limit = loop_active_only && have_active_count
-                       ? (uint8_t)(active_objects > max_contacts
-                                   ? max_contacts : active_objects)
+                       ? (uint8_t)active_objects
                        : max_contacts;
             object_index = 0u;
             previous_loop_bit_offset = bit_offset;
@@ -355,10 +357,11 @@ SynaTcmParseTouchReport(const uint8_t *config,
             result = SynaReadField(config, config_length, &config_index,
                                    report, report_length, &bit_offset, &data);
             if (result != SYNA_RESULT_OK) return result;
-            object_index = (uint8_t)data;
-            if (object_index >= max_contacts) {
+            if (data >= max_contacts || (seen_ids & (1u << data)) != 0u) {
                 return SYNA_RESULT_OUT_OF_RANGE;
             }
+            seen_ids |= 1u << data;
+            object_index = (uint8_t)data;
             frame->contacts[object_index].index = object_index;
             if (frame->parsed_contacts <= object_index) {
                 frame->parsed_contacts = (uint8_t)(object_index + 1u);
@@ -384,6 +387,8 @@ SynaTcmParseTouchReport(const uint8_t *config,
             if (frame->parsed_contacts <= object_index) {
                 frame->parsed_contacts = (uint8_t)(object_index + 1u);
             }
+            if (code == SYNA_TOUCH_OBJECT_N_CLASSIFICATION && data > UINT8_MAX)
+                return SYNA_RESULT_OUT_OF_RANGE;
             if (code == SYNA_TOUCH_OBJECT_N_CLASSIFICATION) contact->classification = (uint8_t)data;
             else if (code == SYNA_TOUCH_OBJECT_N_X_POSITION) contact->x = data;
             else if (code == SYNA_TOUCH_OBJECT_N_Y_POSITION) contact->y = data;
@@ -414,6 +419,7 @@ SynaTcmParseTouchReport(const uint8_t *config,
             else if (code == SYNA_TOUCH_GESTURE_DOUBLE_TAP) frame->gesture_double_tap = data;
             else if (code == SYNA_TOUCH_FRAME_RATE) frame->frame_rate = data;
             else if (code == SYNA_TOUCH_NUM_OF_ACTIVE_OBJECTS) {
+                if (data > max_contacts) return SYNA_RESULT_OUT_OF_RANGE;
                 active_objects = data;
                 frame->active_objects = data;
                 have_active_count = 1u;

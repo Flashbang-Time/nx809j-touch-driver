@@ -6,7 +6,9 @@ This is the touch part of my Windows-on-NX809J port. Windows PE now boots on the
 
 ## Where things stand
 
-The ARM64 driver builds and the protocol tests pass. On the phone, WinPE accepts the package, but the latest captured touch-device error is **Code 10 (`CM_PROB_FAILED_START`)**.
+On the NX809J, 0.4.1 reached the SPI engine and failed with Code 10. SE19 reported SPI protocol 1 and a disabled FIFO. The driver returned `0xC00000BB` at stage `0xB`, before its first touchscreen read.
+
+Version 0.5.0 tries software SPI on GPIO48–51 when the FIFO is disabled. It needs the matching ZTE0002 firmware resource. The existing FIFO path remains available on engines reporting FIFO support. See [testing notes](docs/testing.md) for the readback and input counters.
 
 ## What is here
 
@@ -15,7 +17,6 @@ The ARM64 driver builds and the protocol tests pass. On the phone, WinPE accepts
 - `tests/`: host-side protocol and report tests. These do not test the phone's hardware.
 - [Hardware notes](docs/hardware.md): board assumptions and ACPI resources.
 - [Testing notes](docs/testing.md): signing, deployment, and startup checkpoints.
-
 
 ## Build
 
@@ -41,7 +42,9 @@ Output: `build-arm64/NxSynaTouch.sys` and the INF. This step does not generate a
 
 You can override the compiler and linker with `NX_CLANG_CL` and `NX_LLD_LINK`. The script defaults to `~/.cache/wdk-28000.2526` when `NX_WDK_ROOT` is unset.
 
-## Protocol tests
+The 0.5.0 PE test package uses the Clang objects with the Microsoft linker. To reproduce that step, copy the seven objects to `build-arm64` on Windows. In a Visual Studio developer PowerShell session, run `./link-arm64.ps1 -WdkLib "C:\path\to\wdk\c\Lib"` with the ARM64 WDK libraries. Generate and sign the catalog after the final link and driver signing.
+
+## Protocol, controller and GPIO tests
 
 These need a C compiler and Make, not the Windows SDK:
 

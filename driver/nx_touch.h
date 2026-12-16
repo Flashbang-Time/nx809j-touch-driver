@@ -3,6 +3,11 @@
 #define NX809J_TOUCH_DRIVER_H
 
 #include <ntddk.h>
+/* Clang otherwise emits the const context descriptor into a second,
+ * read-only .data section. It only needs read access. */
+#if defined(__clang__) && !defined(WDF_TYPE_DEFAULT_SECTION_NAME)
+#define WDF_TYPE_DEFAULT_SECTION_NAME ".rdata"
+#endif
 #include <wdf.h>
 
 #define RESHUB_USE_HELPER_ROUTINES
@@ -25,6 +30,8 @@
 #define NX809J_RESET_PIN_BASE     0x0F142000ull
 #define NX809J_IRQ_PIN_BASE       0x0F19E000ull
 #define NX809J_PIN_PAGE_SIZE      0x1000u
+#define NX809J_SPI_PIN_BASE       0x0F130000ull
+#define NX809J_SPI_PIN_SIZE       (4u * NX809J_PIN_PAGE_SIZE)
 #define NX_TOUCH_POLL_MS         8u
 
 typedef enum NxBusBackend {
@@ -51,6 +58,11 @@ typedef struct NxDeviceContext {
     BOOLEAN ControllerReady;
     BOOLEAN DiagFirstReport;
     BOOLEAN DiagFirstSubmit;
+    ULONG Polls, IrqReads, BusErrors, TouchFrames, ParseErrors, ContactFrames;
+    ULONG LastHeader, LastBusError, LastParseError, LastHidStatus, LastContact;
+    ULONGLONG NextSnapshot;
+    BOOLEAN SavedPins;
+    ULONG SavedResetControl, SavedResetOutput, SavedIrqControl;
     BOOLEAN PollingMode;
     PUCHAR ResetPinBase;
     PUCHAR IrqPinBase;
@@ -67,8 +79,10 @@ typedef struct NxDeviceContext {
     ULONG GeniFifoWidthBits;
     ULONG GeniClockSelect;
     ULONG GeniClockDivider;
-    BOOLEAN ProgramTlmm;
-    BOOLEAN TlmmStateSaved;
+    PUCHAR SpiPinBase;
+    BOOLEAN PollingId;
+    BOOLEAN SoftSpiActive;
+    ULONG SpiPinsTouched;
     ULONG TlmmSavedControl[4];
     ULONG TlmmSavedIo[4];
     BOOLEAN GeniReady;
@@ -112,6 +126,7 @@ NTSTATUS NxBusRead(_In_ NxDeviceContext *Context,
                    _In_ size_t Length);
 NTSTATUS NxSetResetPin(_In_ NxDeviceContext *Context, _In_ BOOLEAN High);
 void NxConfigurePollingPins(_In_ NxDeviceContext *Context);
+void NxRestorePollingPins(_In_ NxDeviceContext *Context);
 BOOLEAN NxPollIrqAsserted(_In_ NxDeviceContext *Context);
 NTSTATUS NxReadWireMessage(_In_ NxDeviceContext *Context,
                            _Out_ SynaTcmMessage *Message);

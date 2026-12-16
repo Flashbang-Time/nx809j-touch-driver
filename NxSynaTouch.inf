@@ -3,7 +3,7 @@ Signature="$WINDOWS NT$"
 Class=System
 ClassGuid={4d36e97d-e325-11ce-bfc1-08002be10318}
 Provider=%Provider%
-DriverVer=11/14/2026,0.3.0.0
+DriverVer=12/16/2026,0.5.0.0
 CatalogFile=NxSynaTouch.cat
 PnpLockdown=1
 
@@ -42,7 +42,7 @@ AddReg=HardwareSettings,PollingSettings
 HKR,,"LowerFilters",0x00010008,"vhf"
 
 [PollingSettings]
-HKR,,"PollingMode",0x00010001,1
+HKR,"Device Parameters","PollingMode",0x00010001,1
 
 [Install.NT.Services]
 AddService=NxSynaTouch,0x00000002,DriverService
@@ -56,6 +56,10 @@ ServiceType=1
 StartType=3
 ErrorControl=1
 ServiceBinary=%13%\NxSynaTouch.sys
+AddReg=DriverParameters
+
+[DriverParameters]
+HKR,Parameters,"NXPackage",0x00010001,5
 
 [Install.NT.Wdf]
 KmdfService=NxSynaTouch,KmdfSettings

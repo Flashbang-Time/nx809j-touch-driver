@@ -97,6 +97,21 @@ NxIssueCommand(_In_ NxDeviceContext *Context,
             continue;
         }
 
+        if (message.code == SYNA_REPORT_IDENTIFY) {
+            /* A reset also sends an ID. Never consume a late command reply
+             * as the response to the next command after a reset. */
+            if (Command != SYNA_CMD_IDENTIFY) {
+                status = STATUS_DEVICE_NOT_READY;
+                break;
+            }
+            if (message.payload_length < 24u) {
+                continue;
+            }
+            status = NxCopyResponse(&message, Response, ResponseCapacity,
+                                    ResponseLength);
+            WdfWaitLockRelease(Context->IoLock);
+            return status;
+        }
         if (message.code >= SYNA_REPORT_IDENTIFY &&
             message.code != SYNA_STATUS_INVALID) {
             NxProcessMessage(Context, &message);
@@ -134,10 +149,16 @@ NxGetControllerInformation(_In_ NxDeviceContext *Context)
     int result;
     SynaTcmMessage startup;
 
+    if (Context->PollingMode) {
+        NxDiagValue(Context, L"NXIrqAfterReset", NxPollIrqAsserted(Context));
+    }
+    Context->LastHeader = 0u;
     status = NxReadWireMessage(Context, &startup);
+    NxDiagValue(Context, L"NXFirstHeader", Context->LastHeader);
     NxDiagValue(Context, L"NXStartupReadStatus", (ULONG)status);
     if (NT_SUCCESS(status)) { NxDiagValue(Context, L"NXStartupMessage", startup.code); }
-    if (NT_SUCCESS(status) && startup.code == SYNA_REPORT_IDENTIFY) {
+    if (NT_SUCCESS(status) && startup.code == SYNA_REPORT_IDENTIFY &&
+        startup.payload_length >= 24u) {
         result = SynaTcmParseIdentification(startup.payload,
                                             startup.payload_length,
                                             &Context->Identification);
@@ -160,16 +181,34 @@ NxGetControllerInformation(_In_ NxDeviceContext *Context)
     }
 
     NxDiagStage(Context, 32u, STATUS_SUCCESS);
-    status = NxIssueCommand(Context, SYNA_CMD_GET_APPLICATION_INFO,
-                            NULL, 0, response, sizeof(response),
-                            &response_length);
-    if (!NT_SUCCESS(status)) {
-        return status;
+    /* The controller can identify in application mode before configuration is ready. */
+    const ULONGLONG started = KeQueryInterruptTime();
+    for (;;) {
+        status = NxIssueCommand(Context, SYNA_CMD_GET_APPLICATION_INFO,
+                                NULL, 0, response, sizeof(response), &response_length);
+        if (!NT_SUCCESS(status)) {
+            return status;
+        }
+        result = SynaTcmParseApplicationInfo(response, response_length,
+                                             &Context->ApplicationInfo);
+        if (result != SYNA_RESULT_OK) {
+            return STATUS_DEVICE_PROTOCOL_ERROR;
+        }
+        NxDiagValue(Context, L"NXAppStatus", Context->ApplicationInfo.status);
+        switch (Context->ApplicationInfo.status) {
+        case 0: /* Ready */
+            return STATUS_SUCCESS;
+        case 1: /* Booting */
+        case 2: /* Updating */
+            if (KeQueryInterruptTime() - started >= 1000ull * 10000ull) {
+                return STATUS_IO_TIMEOUT;
+            }
+            NxDelayMilliseconds(100u);
+            break;
+        default:
+            return STATUS_DEVICE_CONFIGURATION_ERROR;
+        }
     }
-    result = SynaTcmParseApplicationInfo(response, response_length,
-                                         &Context->ApplicationInfo);
-    return result == SYNA_RESULT_OK
-         ? STATUS_SUCCESS : STATUS_DEVICE_PROTOCOL_ERROR;
 }
 
 static NTSTATUS
@@ -185,8 +224,13 @@ NxConfigureTouchReports(_In_ NxDeviceContext *Context)
     status = NxIssueCommand(Context, SYNA_CMD_GET_TOUCH_REPORT_CONFIG,
                             NULL, 0, response, sizeof(response),
                             &response_length);
-    if (!NT_SUCCESS(status) ||
-        response_length < SynaNx809jStockReportConfigLength ||
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+    if (response_length == 0u) {
+        return STATUS_DEVICE_PROTOCOL_ERROR;
+    }
+    if (response_length < SynaNx809jStockReportConfigLength ||
         RtlCompareMemory(response, SynaNx809jStockReportConfig,
                          SynaNx809jStockReportConfigLength) !=
             SynaNx809jStockReportConfigLength) {
@@ -202,6 +246,16 @@ NxConfigureTouchReports(_In_ NxDeviceContext *Context)
                                 stock, (uint16_t)desired_length, NULL, 0, NULL);
         if (!NT_SUCCESS(status)) {
             return status;
+        }
+        status = NxIssueCommand(Context, SYNA_CMD_GET_TOUCH_REPORT_CONFIG,
+                                NULL, 0, response, sizeof(response), &response_length);
+        if (!NT_SUCCESS(status)) {
+            return status;
+        }
+        if (response_length < SynaNx809jStockReportConfigLength ||
+            RtlCompareMemory(response, stock, SynaNx809jStockReportConfigLength)
+                != SynaNx809jStockReportConfigLength) {
+            return STATUS_DEVICE_PROTOCOL_ERROR;
         }
     }
     RtlCopyMemory(Context->ReportConfig, SynaNx809jStockReportConfig,
@@ -252,7 +306,11 @@ NxControllerStart(_In_ NxDeviceContext *Context)
     }
 
     /* Reporting is already enabled. A rejected rezero is nonfatal. */
-    (void)NxIssueCommand(Context, SYNA_CMD_REZERO, NULL, 0, NULL, 0, NULL);
+    status = NxIssueCommand(Context, SYNA_CMD_REZERO, NULL, 0, NULL, 0, NULL);
+    NxDiagValue(Context, L"NXRezero", (ULONG)status);
+    if (status == STATUS_DEVICE_NOT_READY) {
+        return status;
+    }
     Context->ControllerReady = TRUE;
     return STATUS_SUCCESS;
 }
@@ -282,6 +340,7 @@ NxProcessMessage(_In_ NxDeviceContext *Context,
         return;
     }
 
+    ++Context->TouchFrames;
     if (!Context->DiagFirstReport) {
         Context->DiagFirstReport = TRUE;
         NxDiagValue(Context, L"NXFirstTouchBytes", Message->payload_length);
@@ -294,9 +353,21 @@ NxProcessMessage(_In_ NxDeviceContext *Context,
                                      &frame);
     if (result == SYNA_RESULT_OK) {
         NTSTATUS submit_status = NxVhfSubmitFrame(Context, &frame);
+        Context->LastHidStatus = (ULONG)submit_status;
+        for (unsigned int i = 0; i < SYNA_TCM_MAX_CONTACTS; ++i) {
+            const SynaContact *contact = &frame.contacts[i];
+            if (contact->classification == 1u || contact->classification == 2u) {
+                ++Context->ContactFrames;
+                Context->LastContact = (contact->x << 16) | (contact->y & 0xFFFFu);
+                break;
+            }
+        }
         if (!Context->DiagFirstSubmit) {
             Context->DiagFirstSubmit = TRUE;
             NxDiagValue(Context, L"NXFirstHidStatus", (ULONG)submit_status);
         }
+    } else {
+        ++Context->ParseErrors;
+        Context->LastParseError = (ULONG)(-result);
     }
 }

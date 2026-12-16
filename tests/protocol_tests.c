@@ -170,6 +170,44 @@ TestFailures(void)
            SYNA_RESULT_TRUNCATED);
 }
 
+static void
+TestMalformedFrames(void)
+{
+    uint8_t bytes[96] = { 0 };
+    const uint8_t wide[] = { SYNA_TOUCH_OBJECT_N_INDEX, 32, SYNA_TOUCH_END };
+    const uint8_t open[] = { SYNA_TOUCH_FOREACH_OBJECT, SYNA_TOUCH_END };
+    SynaTouchFrame frame;
+    NxHidTouchReport old = { 0 }, out = { 0 };
+    uint32_t v;
+    assert(SynaTcmGetBits(bytes, SIZE_MAX, 0, 1, &v) == SYNA_RESULT_TRUNCATED);
+    bytes[1] = 1;
+    assert(SynaTcmParseTouchReport(wide, sizeof(wide), bytes, 4, 10, &frame)
+           == SYNA_RESULT_OUT_OF_RANGE);
+    assert(SynaTcmParseTouchReport(open, sizeof(open), bytes, 4, 10, &frame)
+           == SYNA_RESULT_MALFORMED_CONFIG);
+    bytes[15] = 11;
+    assert(SynaTcmParseTouchReport(SynaNx809jStockReportConfig,
+           SynaNx809jStockReportConfigLength, bytes, sizeof(bytes), 10, &frame)
+           == SYNA_RESULT_OUT_OF_RANGE);
+    bytes[15] = 2;
+    assert(SynaTcmParseTouchReport(SynaNx809jStockReportConfig,
+           SynaNx809jStockReportConfigLength, bytes, sizeof(bytes), 10, &frame)
+           == SYNA_RESULT_OUT_OF_RANGE);
+    bytes[15] = 10;
+    for (unsigned i = 0; i < 10; ++i) bytes[16+8*i] = (uint8_t)(0x10 + i);
+    for (size_t len = 0; len < sizeof(bytes); ++len)
+        assert(SynaTcmParseTouchReport(SynaNx809jStockReportConfig,
+               SynaNx809jStockReportConfigLength, bytes, len, 10, &frame)
+               == SYNA_RESULT_TRUNCATED);
+    assert(SynaTcmParseTouchReport(SynaNx809jStockReportConfig,
+           SynaNx809jStockReportConfigLength, bytes, sizeof(bytes), 10, &frame) == 0);
+    SynaHidBuildTouchReport(&frame, 1215, 2687, &old);
+    assert(old.contact_count == 10);
+    old.contacts[0].contact_id = 255;
+    SynaHidAppendReleases(&old, &out);
+    assert(out.contact_count == 9);
+}
+
 int
 main(void)
 {
@@ -178,6 +216,7 @@ main(void)
     TestTouchParserAndHid();
     TestStockTouchAndRelease();
     TestFailures();
+    TestMalformedFrames();
     puts("NX809J Synaptics protocol tests: PASS");
     return 0;
 }

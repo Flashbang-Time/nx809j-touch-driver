@@ -24,7 +24,7 @@ The diagnostic build writes best-effort DWORDs below:
 HKLM\SYSTEM\CurrentControlSet\Services\NxSynaTouch\Parameters
 ```
 
-`NXDiagnosticVersion` is 3. `NXStage` and `NXStatus` track startup and NTSTATUS. Registry output displays DWORDs in hexadecimal.
+In 0.5.0 the package, entry and diagnostic versions are 5. `NXAdd` records entry into device creation. Look at PnP status first if these are missing. `NXStage` and `NXStatus` track startup and NTSTATUS. Registry output displays DWORDs in hexadecimal.
 
 | NXStage (hex) | Meaning |
 | --- | --- |
@@ -34,7 +34,7 @@ HKLM\SYSTEM\CurrentControlSet\Services\NxSynaTouch\Parameters
 | `4` | Resources mapped |
 | `5` | VHF creation returned |
 | `A` | Entering GENI initialization |
-| `B` | GENI initialization returned |
+| `B` | Bus selection and setup returned |
 | `14` | Reset sequence |
 | `1E` | Identification |
 | `1F` | Identification parsed |
@@ -47,6 +47,23 @@ Other values include `NXPollingMode`, `NXSeLength`, `NXWrapperLength`, `NXGeniPr
 
 `NXFirstTouchBytes` records the first touch report received by the ready controller path. `NXFirstHidStatus` records the first parsed frame's VHF submission result. Neither proves correct on-screen input. Missing checkpoints can mean that code was not reached or that the best-effort registry write failed.
 
-These are startup/first-report diagnostics, not a continuous trace. A stage may contain a success/pending value while its operation is still in progress. Later starts or resume attempts may leave earlier first-report values in place.
+The polling path also publishes a snapshot about every two seconds. Counters accumulate over the device context lifetime. Earlier errors or first-report values can survive another D0 entry.
+
+| Values | What to check |
+| --- | --- |
+| `NXHardwareIdStatus`, `NXPollingMode` | On ZTE0002 expect a successful ID query (0) and polling mode 1. |
+| `NXPins`, `NXSeLength` | Expect 3 (both reset and IRQ resources) and 0x4000 on ZTE0002. |
+| `NXGeniProtocol`, `NXGeniIfDisable` | SPI protocol 1 with bit zero set selects GPIO SPI on ZTE0002. |
+| `NXSoftMap` | 0 missing resource, 1 found, 2 mapped. |
+| `NXSoftStage`, `NXSoftStatus` | 1 resource check, 2 engine idle check, 3 original pin state, 4 configuration readback, 5 ready. |
+| `NXOldMux`, `NXPinReadback` | Original mux nibbles (GPIO48 lowest). Output latch mask should be A, with MOSI and CS high. This cannot verify voltage at the panel. |
+| `NXBadPin`, `NXPinControl`, `NXGeniState` | Pin index in hex, control value if rejected and GENI status before switching. |
+| `NXIrqAfterReset`, `NXFirstHeader` | 1 for IRQ asserted after reset. Check the first header against the latest. An A5 marker alone does not establish a valid ID. |
+| `NXHeader` | Most recent four received header bytes in wire order. A TouchComm marker is A5. Zero before any successful bus read is inconclusive. |
+| `NXPolls`, `NXIrqReads` | Timer ticks and reads attempted while the IRQ pin was low. An unchanged IRQ counter while dragging warrants checking GPIO158 and controller power. |
+| `NXBusErrors`, `NXBusError` | Read failures and most recent failing NTSTATUS in polling. |
+| `NXFrames`, `NXParseErrors`, `NXParseError` | Touch reports, failed parses and last parser error magnitude. |
+| `NXContacts`, `NXLastXY` | Frames with a finger or glove and the last such frame's first position. X occupies the upper 16 bits and Y the lower 16. |
+| `NXHid` | Latest submission status, including empty frames. Zero alone cannot prove that the shell responded. |
 
 For a report, include the Windows build, firmware version, ACPI ID, device problem code/status, and available `NX*` values. Say whether the panel was touched, whether a HID touchscreen appeared, and whether any contact response occurred.

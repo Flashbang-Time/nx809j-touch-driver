@@ -22,11 +22,31 @@ NxConfigurePollingPins(_In_ NxDeviceContext *Context)
     volatile ULONG *reset = (volatile ULONG *)Context->ResetPinBase;
     volatile ULONG *irq = (volatile ULONG *)Context->IrqPinBase;
 
+    if (!Context->SavedPins) {
+        Context->SavedResetControl = READ_REGISTER_ULONG(reset);
+        Context->SavedResetOutput = READ_REGISTER_ULONG(
+            (volatile ULONG *)(Context->ResetPinBase + NX_GPIO_IO)) & NX_GPIO_IO_OUT;
+        Context->SavedIrqControl = READ_REGISTER_ULONG(irq);
+        Context->SavedPins = TRUE;
+    }
     NxSetPollingReset(Context, TRUE);
     WRITE_REGISTER_ULONG(reset, (READ_REGISTER_ULONG(reset) & ~NX_GPIO_CONFIG_MASK) |
                          NX_GPIO_CONFIG_8MA_PULLUP | NX_GPIO_CONFIG_OUTPUT);
     WRITE_REGISTER_ULONG(irq, (READ_REGISTER_ULONG(irq) & ~NX_GPIO_CONFIG_MASK) |
                          NX_GPIO_CONFIG_8MA_PULLUP);
+}
+
+void
+NxRestorePollingPins(_In_ NxDeviceContext *Context)
+{
+    if (Context->SavedPins) {
+        WRITE_REGISTER_ULONG((volatile ULONG *)Context->IrqPinBase,
+                             Context->SavedIrqControl);
+        WRITE_REGISTER_ULONG((volatile ULONG *)Context->ResetPinBase,
+                             Context->SavedResetControl);
+        NxSetPollingReset(Context, Context->SavedResetOutput != 0u);
+        Context->SavedPins = FALSE;
+    }
 }
 
 BOOLEAN
@@ -189,6 +209,10 @@ NxReadWireMessage(_In_ NxDeviceContext *Context,
     if (!NT_SUCCESS(status)) {
         return status;
     }
+    /* Show the four bytes in wire order, e.g. A5 10 18 00. */
+    Context->LastHeader = ((ULONG)Context->RxWire[0] << 24) |
+                          ((ULONG)Context->RxWire[1] << 16) |
+                          ((ULONG)Context->RxWire[2] << 8) | Context->RxWire[3];
     if (Context->RxWire[0] != SYNA_TCM_MESSAGE_MARKER) {
         return STATUS_DEVICE_PROTOCOL_ERROR;
     }

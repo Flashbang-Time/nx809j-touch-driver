@@ -57,11 +57,14 @@ static UCHAR NxTouchReportDescriptor[] = {
     NX_FINGER_COLLECTION,
     0x05, 0x0D,                         /* Usage Page (Digitizers) */
     0x09, 0x56,                         /* Usage (Scan Time) */
+    0x55, 0x0C,                         /* Unit Exponent (-4) */
+    0x66, 0x01, 0x10,                   /* Seconds, tick = 100 us */
     0x16, 0x00, 0x00,                   /* Logical Minimum (0) */
     0x26, 0xFF, 0xFF,                   /* Logical Maximum (65535) */
     0x75, 0x10,                         /* Report Size (16) */
     0x95, 0x01,                         /* Report Count (1) */
     0x81, 0x02,                         /* Input (Data,Var,Abs) */
+    0x55, 0x00, 0x65, 0x00,             /* Unitless counts */
     0x09, 0x54,                         /* Usage (Contact Count) */
     0x15, 0x00,                         /* Logical Minimum (0) */
     0x25, 0x0A,                         /* Logical Maximum (10) */

@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
- * Minimal polling Qualcomm GENI SPI master for NX809J QUPv3 wrapper 4 SE19.
+ * NX809J SE19 touch bus. Use GPIO SPI if the SE has no FIFO interface.
  *
  * This deliberately implements only the one hardware contract used by the
  * Synaptics S3910V: SPI mode 0, CS0, MSB first, 8 bits per word.  It mirrors
@@ -108,9 +108,7 @@
 #define NX_SPI_OPCODE_CS_DEASSERT       9u
 #define NX_SPI_CS_TOGGLE                (1u << 1)
 
-#define NX_TLMM_SPI_PHYSICAL_BASE       0x0F130000ull
-#define NX_TLMM_SPI_MAPPING_SIZE        0x00004000u
-#define NX_TLMM_PIN_STRIDE              0x1000u
+#define NX_GENI_S_CMD_ACTIVE            (1u << 12)
 #define NX_TLMM_CTL_OFFSET              0x000u
 #define NX_TLMM_IO_OFFSET               0x004u
 #define NX_TLMM_PULL_MASK               0x003u
@@ -391,83 +389,163 @@ NxGeniTransfer(_In_ NxDeviceContext *Context,
     return NT_SUCCESS(status) ? cs_status : status;
 }
 
-static NTSTATUS
-NxTlmmConfigureSpiPins(_Inout_ NxDeviceContext *Context)
+/* Only the ZTE0002 polling device with a matching PnP resource may use
+ * GPIO48..51. No writes to the GPI engine or the read-only FIFO flag. */
+enum { NxMiso = 0, NxMosi, NxClock, NxSelect, NxPinCount };
+
+static __forceinline volatile ULONG *
+NxPinRegister(NxDeviceContext *Context, ULONG Pin, ULONG Offset)
 {
-    PHYSICAL_ADDRESS physical_address;
-    PUCHAR base;
-    ULONG index;
+    return (volatile ULONG *)(Context->SpiPinBase + Pin * NX809J_PIN_PAGE_SIZE + Offset);
+}
 
-    if (!Context->ProgramTlmm) {
-        return STATUS_SUCCESS;
-    }
-
-    physical_address.QuadPart = NX_TLMM_SPI_PHYSICAL_BASE;
-    base = (PUCHAR)MmMapIoSpaceEx(physical_address,
-                                 NX_TLMM_SPI_MAPPING_SIZE,
-                                 PAGE_READWRITE | PAGE_NOCACHE);
-    if (base == NULL) {
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
-
-    for (index = 0u; index < 4u; ++index) {
-        volatile ULONG *control =
-            (volatile ULONG *)(base + index * NX_TLMM_PIN_STRIDE +
-                               NX_TLMM_CTL_OFFSET);
-        volatile ULONG *io =
-            (volatile ULONG *)(base + index * NX_TLMM_PIN_STRIDE +
-                               NX_TLMM_IO_OFFSET);
-        ULONG value = READ_REGISTER_ULONG(control);
-
-        Context->TlmmSavedControl[index] = value;
-        Context->TlmmSavedIo[index] = READ_REGISTER_ULONG(io);
-        value &= ~(NX_TLMM_PULL_MASK | NX_TLMM_FUNCTION_MASK |
-                   NX_TLMM_DRIVE_MASK);
-        value |= NX_TLMM_FUNCTION_QUP4_SE0 | NX_TLMM_DRIVE_6MA;
-        if (index == 3u) {
-            /* Match stock GPIO51 output-low state before handing it to CS0. */
-            WRITE_REGISTER_ULONG(io,
-                Context->TlmmSavedIo[index] & ~NX_TLMM_GPIO_OUTPUT_VALUE);
-            value |= NX_TLMM_OUTPUT_ENABLE;
-        }
-        WRITE_REGISTER_ULONG(control, value);
-    }
-    KeMemoryBarrier();
-    Context->TlmmStateSaved = TRUE;
-    MmUnmapIoSpace(base, NX_TLMM_SPI_MAPPING_SIZE);
-    return STATUS_SUCCESS;
+static __forceinline void
+NxSetLine(NxDeviceContext *Context, ULONG Pin, ULONG High)
+{
+    ULONG value = Context->TlmmSavedIo[Pin] & ~NX_TLMM_GPIO_OUTPUT_VALUE;
+    WRITE_REGISTER_ULONG(NxPinRegister(Context, Pin, NX_TLMM_IO_OFFSET),
+                         High ? value | NX_TLMM_GPIO_OUTPUT_VALUE : value);
 }
 
 static void
 NxTlmmRestoreSpiPins(_Inout_ NxDeviceContext *Context)
 {
-    PHYSICAL_ADDRESS physical_address;
-    PUCHAR base;
-    ULONG index;
+    /* Restore clock and data with CS inactive. Undo only pins we touched. */
+    static const ULONG order[] = { NxClock, NxMosi, NxMiso, NxSelect };
+    ULONG i;
+    Context->SoftSpiActive = FALSE;
+    if (Context->SpiPinsTouched == 0u) {
+        return;
+    }
+    NxSetLine(Context, NxSelect, 1u);
+    for (i = 0; i < NxPinCount; ++i) {
+        ULONG pin = order[i];
+        if ((Context->SpiPinsTouched & (1u << pin)) != 0u) {
+            WRITE_REGISTER_ULONG(NxPinRegister(Context, pin, NX_TLMM_CTL_OFFSET),
+                                 Context->TlmmSavedControl[pin]);
+            if (pin != NxMiso) {
+                NxSetLine(Context, pin, Context->TlmmSavedIo[pin] & NX_TLMM_GPIO_OUTPUT_VALUE);
+            }
+        }
+    }
+    Context->SpiPinsTouched = 0u;
+}
 
-    if (!Context->ProgramTlmm || !Context->TlmmStateSaved) {
-        return;
+static NTSTATUS
+NxTlmmConfigureSpiPins(_Inout_ NxDeviceContext *Context)
+{
+    static const ULONG order[] = { NxSelect, NxMiso, NxClock, NxMosi };
+    ULONG i, state, muxes = 0u, outputs = 0u;
+    const ULONG mask = NX_TLMM_PULL_MASK | NX_TLMM_FUNCTION_MASK |
+                       NX_TLMM_DRIVE_MASK | NX_TLMM_OUTPUT_ENABLE;
+
+    NxDiagValue(Context, L"NXSoftStage", 1u);
+    if (!Context->PollingId || !Context->PollingMode || Context->SpiPinBase == NULL) {
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
     }
-    physical_address.QuadPart = NX_TLMM_SPI_PHYSICAL_BASE;
-    base = (PUCHAR)MmMapIoSpaceEx(physical_address,
-                                 NX_TLMM_SPI_MAPPING_SIZE,
-                                 PAGE_READWRITE | PAGE_NOCACHE);
-    if (base == NULL) {
-        return;
+    state = NxReadRegister(Context, NX_GENI_STATUS);
+    NxDiagValue(Context, L"NXGeniState", state);
+    NxDiagValue(Context, L"NXSoftStage", 2u);
+    if ((state & (NX_GENI_M_CMD_ACTIVE | NX_GENI_S_CMD_ACTIVE)) != 0u) {
+        return STATUS_DEVICE_BUSY;
     }
-    for (index = 0u; index < 4u; ++index) {
-        volatile ULONG *control =
-            (volatile ULONG *)(base + index * NX_TLMM_PIN_STRIDE +
-                               NX_TLMM_CTL_OFFSET);
-        volatile ULONG *io =
-            (volatile ULONG *)(base + index * NX_TLMM_PIN_STRIDE +
-                               NX_TLMM_IO_OFFSET);
-        WRITE_REGISTER_ULONG(io, Context->TlmmSavedIo[index]);
-        WRITE_REGISTER_ULONG(control, Context->TlmmSavedControl[index]);
+
+    /* Inspect all four before handing over even the first pin. */
+    NxDiagValue(Context, L"NXSoftStage", 3u);
+    for (i = 0u; i < NxPinCount; ++i) {
+        ULONG ctrl = READ_REGISTER_ULONG(NxPinRegister(Context, i, NX_TLMM_CTL_OFFSET));
+        ULONG io = READ_REGISTER_ULONG(NxPinRegister(Context, i, NX_TLMM_IO_OFFSET));
+        ULONG mux = ctrl & NX_TLMM_FUNCTION_MASK;
+        if ((mux != 0u && mux != NX_TLMM_FUNCTION_QUP4_SE0) || io == MAXULONG) {
+            NxDiagValue(Context, L"NXBadPin", 48u + i);
+            NxDiagValue(Context, L"NXPinControl", ctrl);
+            return STATUS_DEVICE_CONFIGURATION_ERROR;
+        }
+        muxes |= (mux >> 2) << (4u * i);
+        Context->TlmmSavedControl[i] = ctrl;
+        Context->TlmmSavedIo[i] = io;
     }
-    KeMemoryBarrier();
-    MmUnmapIoSpace(base, NX_TLMM_SPI_MAPPING_SIZE);
-    Context->TlmmStateSaved = FALSE;
+    NxDiagValue(Context, L"NXOldMux", muxes);
+    NxDiagValue(Context, L"NXSoftStage", 4u);
+    for (i = 0u; i < NxPinCount; ++i) {
+        ULONG pin = order[i];
+        ULONG high = pin == NxSelect || pin == NxMosi;
+        ULONG ctrl = (Context->TlmmSavedControl[pin] & ~mask) | NX_TLMM_DRIVE_6MA;
+        ULONG actual;
+        Context->SpiPinsTouched |= 1u << pin;
+        if (pin != NxMiso) {
+            /* Preload the output latch before enabling the GPIO driver. */
+            NxSetLine(Context, pin, high);
+            ctrl |= NX_TLMM_OUTPUT_ENABLE;
+        }
+        WRITE_REGISTER_ULONG(NxPinRegister(Context, pin, NX_TLMM_CTL_OFFSET), ctrl);
+        actual = READ_REGISTER_ULONG(NxPinRegister(Context, pin, NX_TLMM_CTL_OFFSET));
+        if ((actual & mask) != (ctrl & mask)) {
+            NxDiagValue(Context, L"NXBadPin", 48u + pin);
+            NxDiagValue(Context, L"NXPinControl", actual);
+            NxTlmmRestoreSpiPins(Context);
+            return STATUS_DEVICE_HARDWARE_ERROR;
+        }
+        if (pin != NxMiso) {
+            ULONG io = READ_REGISTER_ULONG(NxPinRegister(Context, pin, NX_TLMM_IO_OFFSET));
+            if ((io & NX_TLMM_GPIO_OUTPUT_VALUE) != 0u) {
+                outputs |= 1u << pin;
+            }
+        }
+    }
+    NxDiagValue(Context, L"NXPinReadback", outputs);
+    if (outputs != ((1u << NxMosi) | (1u << NxSelect))) {
+        NxTlmmRestoreSpiPins(Context);
+        return STATUS_DEVICE_HARDWARE_ERROR;
+    }
+    Context->SoftSpiActive = TRUE;
+    NxDiagValue(Context, L"NXSoftStage", 5u);
+    return STATUS_SUCCESS;
+}
+
+/* Mode 0, MSB first. One active-low CS pulse per TouchComm bus operation,
+ * including a separate pulse for a continued read. Run only at PASSIVE_LEVEL.
+ * No interrupt masking. Preemption can stretch a half-cycle. */
+static NTSTATUS
+NxSoftTransfer(NxDeviceContext *Context, const uint8_t *Tx, uint8_t *Rx, size_t Length)
+{
+    size_t i;
+    ULONGLONG started;
+    NTSTATUS status = STATUS_SUCCESS;
+    if (!Context->SoftSpiActive || (Tx == NULL) == (Rx == NULL) ||
+        Length == 0u || Length > SYNA_TCM_MAX_PAYLOAD_SIZE + 3u) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    started = KeQueryInterruptTime();
+    NxSetLine(Context, NxSelect, 0u);
+    KeStallExecutionProcessor(1u);
+    for (i = 0; i < Length; ++i) {
+        ULONG bit, value = Tx != NULL ? Tx[i] : 0xFFu;
+        ULONG sample = 0u;
+        if ((i & 15u) == 0u && NxTimedOut(started, NX_TOUCH_IO_TIMEOUT_MS)) {
+            status = STATUS_IO_TIMEOUT;
+            break;
+        }
+        for (bit = 0x80u; bit != 0u; bit >>= 1) {
+            NxSetLine(Context, NxMosi, value & bit);
+            KeStallExecutionProcessor(1u);
+            NxSetLine(Context, NxClock, 1u);
+            KeStallExecutionProcessor(1u);
+            if (Rx != NULL) {
+                sample = (sample << 1) |
+                         (READ_REGISTER_ULONG(NxPinRegister(Context, NxMiso, NX_TLMM_IO_OFFSET)) & 1u);
+            }
+            NxSetLine(Context, NxClock, 0u);
+        }
+        if (Rx != NULL) {
+            Rx[i] = (uint8_t)sample;
+        }
+    }
+    KeStallExecutionProcessor(1u);
+    NxSetLine(Context, NxSelect, 1u);
+    NxSetLine(Context, NxMosi, 1u);
+    KeStallExecutionProcessor(1u);
+    return status;
 }
 
 NTSTATUS
@@ -483,11 +561,6 @@ NxGeniInitialize(_Inout_ NxDeviceContext *Context)
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     }
 
-    status = NxTlmmConfigureSpiPins(Context);
-    if (!NT_SUCCESS(status)) {
-        return status;
-    }
-
     protocol = (NxReadRegister(Context, NX_GENI_FW_REVISION_RO) >> 8) & 0xFFu;
     NxDiagValue(Context, L"NXGeniProtocol", protocol);
     if (protocol != NX_GENI_PROTOCOL_SPI) {
@@ -499,12 +572,13 @@ NxGeniInitialize(_Inout_ NxDeviceContext *Context)
     }
     value = NxReadRegister(Context, NX_GENI_IF_DISABLE_RO);
     NxDiagValue(Context, L"NXGeniIfDisable", value);
+    if (value == MAXULONG) {
+        return STATUS_DEVICE_HARDWARE_ERROR;
+    }
     if ((value & NX_GENI_FIFO_IF_DISABLE) != 0u) {
-        KdPrintEx((DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
-            "NxSynaTouch: SE19 FIFO is disabled (GENI_IF_DISABLE_RO=%#lx)\n",
-            value));
-        NxTlmmRestoreSpiPins(Context);
-        return STATUS_NOT_SUPPORTED;
+        status = NxTlmmConfigureSpiPins(Context);
+        NxDiagValue(Context, L"NXSoftStatus", (ULONG)status);
+        return status;
     }
 
     parameter0 = NxReadRegister(Context, NX_GENI_HW_PARAM_0);
@@ -603,6 +677,9 @@ NxGeniWrite(_In_ NxDeviceContext *Context,
             _In_reads_bytes_(Length) const uint8_t *Buffer,
             _In_ size_t Length)
 {
+    if (Context->SoftSpiActive) {
+        return NxSoftTransfer(Context, Buffer, NULL, Length);
+    }
     return NxGeniTransfer(Context, Buffer, NULL, Length);
 }
 
@@ -612,5 +689,8 @@ NxGeniRead(_In_ NxDeviceContext *Context,
            _In_ size_t Length)
 {
     /* Stock syna_spi_read sends 0xFF on MOSI for every byte read. */
+    if (Context->SoftSpiActive) {
+        return NxSoftTransfer(Context, NULL, Buffer, Length);
+    }
     return NxGeniTransfer(Context, NULL, Buffer, Length);
 }

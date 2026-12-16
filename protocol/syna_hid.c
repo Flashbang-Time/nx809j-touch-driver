@@ -30,7 +30,8 @@ SynaHidBuildTouchReport(const SynaTouchFrame *frame,
         NxHidContact *destination;
 
         /* S3910V reports 1 for finger and 2 for gloved finger. */
-        if (source->classification != 1u && source->classification != 2u) {
+        if (source->index >= SYNA_TCM_MAX_CONTACTS ||
+            (source->classification != 1u && source->classification != 2u)) {
             continue;
         }
 
@@ -50,17 +51,26 @@ SynaHidAppendReleases(const NxHidTouchReport *previous, NxHidTouchReport *report
     unsigned int active_ids = 0;
     uint8_t i;
 
+    if (report->contact_count > SYNA_TCM_MAX_CONTACTS ||
+        previous->contact_count > SYNA_TCM_MAX_CONTACTS) {
+        return;
+    }
     for (i = 0; i < report->contact_count; ++i) {
-        active_ids |= 1u << report->contacts[i].contact_id;
+        if (report->contacts[i].contact_id < SYNA_TCM_MAX_CONTACTS) {
+            active_ids |= 1u << report->contacts[i].contact_id;
+        }
     }
     for (i = 0; i < previous->contact_count &&
                 report->contact_count < SYNA_TCM_MAX_CONTACTS; ++i) {
         const NxHidContact *old = &previous->contacts[i];
         NxHidContact *released;
 
-        if ((active_ids & (1u << old->contact_id)) != 0u) {
+        if (old->contact_id >= SYNA_TCM_MAX_CONTACTS ||
+            (old->flags & NX_TOUCH_FLAG_TIP_SWITCH) == 0u ||
+            (active_ids & (1u << old->contact_id)) != 0u) {
             continue;
         }
+        active_ids |= 1u << old->contact_id;
         released = &report->contacts[report->contact_count++];
         *released = *old;
         released->flags &= (uint8_t)~NX_TOUCH_FLAG_TIP_SWITCH;

@@ -3,19 +3,25 @@
 
 /* Best-effort diagnostics at PASSIVE_LEVEL; never change hardware outcomes.
  * PE can read these values even when PnP reports only a generic Code 10. */
-void
-NxDiagValue(_In_ NxDeviceContext *Context, _In_ PCWSTR Name, _In_ ULONG Value)
+static void
+NxDriverValue(_In_ WDFDRIVER Driver, _In_ PCWSTR Name, _In_ ULONG Value)
 {
     WDFKEY key;
     UNICODE_STRING name;
     if (!NT_SUCCESS(WdfDriverOpenParametersRegistryKey(
-            WdfDeviceGetDriver(Context->Device), KEY_SET_VALUE,
+            Driver, KEY_SET_VALUE,
             WDF_NO_OBJECT_ATTRIBUTES, &key))) {
         return;
     }
     RtlInitUnicodeString(&name, Name);
     (void)WdfRegistryAssignULong(key, &name, Value);
     WdfRegistryClose(key);
+}
+
+void
+NxDiagValue(_In_ NxDeviceContext *Context, _In_ PCWSTR Name, _In_ ULONG Value)
+{
+    NxDriverValue(WdfDeviceGetDriver(Context->Device), Name, Value);
 }
 
 void
@@ -32,7 +38,6 @@ NxReadDeviceSettings(_In_ WDFDEVICE Device, _Inout_ NxDeviceContext *Context)
     UNICODE_STRING name;
     ULONG value;
 
-    Context->ProgramTlmm = FALSE;
     Context->GeniClockSelect = 0u;
     Context->GeniClockDivider = 2u;
 
@@ -44,10 +49,6 @@ NxReadDeviceSettings(_In_ WDFDEVICE Device, _Inout_ NxDeviceContext *Context)
         return;
     }
 
-    RtlInitUnicodeString(&name, L"ProgramTlmm");
-    if (NT_SUCCESS(WdfRegistryQueryULong(key, &name, &value))) {
-        Context->ProgramTlmm = value != 0u;
-    }
     RtlInitUnicodeString(&name, L"PollingMode");
     if (NT_SUCCESS(WdfRegistryQueryULong(key, &name, &value))) {
         Context->PollingMode = value == 1u;
@@ -62,6 +63,50 @@ NxReadDeviceSettings(_In_ WDFDEVICE Device, _Inout_ NxDeviceContext *Context)
         Context->GeniClockDivider = value;
     }
     WdfRegistryClose(key);
+}
+
+/* During drvload, per-device AddReg values may not be visible in DeviceAdd.
+ * The ACPI hardware ID defines the resource contract before we create
+ * either a passive interrupt or the polling timer. Parse a bounded MULTI_SZ. */
+static void
+NxSelectHardwareMode(_In_ WDFDEVICE Device, _Inout_ NxDeviceContext *Context)
+{
+    WCHAR ids[512];
+    ULONG bytes = 0;
+    ULONG pos = 0;
+    UNICODE_STRING id;
+    UNICODE_STRING poll = RTL_CONSTANT_STRING(L"ACPI\\ZTE0002");
+    UNICODE_STRING poll_long = RTL_CONSTANT_STRING(L"ACPI\\VEN_ZTE&DEV_0002");
+    UNICODE_STRING spb = RTL_CONSTANT_STRING(L"ACPI\\ZTE0001");
+    UNICODE_STRING spb_long = RTL_CONSTANT_STRING(L"ACPI\\VEN_ZTE&DEV_0001");
+    NTSTATUS status = WdfDeviceQueryProperty(Device, DevicePropertyHardwareID,
+                                              sizeof(ids), ids, &bytes);
+    NxDiagValue(Context, L"NXHardwareIdStatus", (ULONG)status);
+    if (!NT_SUCCESS(status) || bytes > sizeof(ids) || bytes % sizeof(WCHAR) != 0u) {
+        return;
+    }
+    while (pos < bytes / sizeof(WCHAR) && ids[pos] != 0) {
+        ULONG start = pos;
+        while (pos < bytes / sizeof(WCHAR) && ids[pos] != 0) {
+            ++pos;
+        }
+        if (pos == bytes / sizeof(WCHAR)) {
+            return;
+        }
+        RtlInitUnicodeString(&id, &ids[start]);
+        if (RtlEqualUnicodeString(&id, &poll, TRUE) ||
+            RtlEqualUnicodeString(&id, &poll_long, TRUE)) {
+            Context->PollingMode = TRUE;
+            Context->PollingId = TRUE;
+            return;
+        }
+        if (RtlEqualUnicodeString(&id, &spb, TRUE) ||
+            RtlEqualUnicodeString(&id, &spb_long, TRUE)) {
+            Context->PollingMode = FALSE;
+            return;
+        }
+        ++pos;
+    }
 }
 
 static NTSTATUS
@@ -104,6 +149,10 @@ NxCreateDeviceObjects(_In_ WDFDEVICE Device, _Inout_ NxDeviceContext *Context)
 static void
 NxUnmapRegisters(_Inout_ NxDeviceContext *Context)
 {
+    if (Context->SpiPinBase != NULL) {
+        MmUnmapIoSpace(Context->SpiPinBase, NX809J_SPI_PIN_SIZE);
+        Context->SpiPinBase = NULL;
+    }
     if (Context->IrqPinBase != NULL) {
         MmUnmapIoSpace(Context->IrqPinBase, NX809J_PIN_PAGE_SIZE);
         Context->IrqPinBase = NULL;
@@ -126,6 +175,7 @@ static void
 NxCloseHardware(_Inout_ NxDeviceContext *Context)
 {
     NxControllerStop(Context);
+    NxRestorePollingPins(Context);
     NxVhfDelete(Context);
     if (Context->ResetTargetOpen) {
         WdfIoTargetClose(Context->ResetTarget);
@@ -147,10 +197,16 @@ DriverEntry(_In_ PDRIVER_OBJECT DriverObject,
             _In_ PUNICODE_STRING RegistryPath)
 {
     WDF_DRIVER_CONFIG config;
+    WDFDRIVER driver;
+    NTSTATUS status;
 
     WDF_DRIVER_CONFIG_INIT(&config, NxEvtDeviceAdd);
-    return WdfDriverCreate(DriverObject, RegistryPath,
-                           WDF_NO_OBJECT_ATTRIBUTES, &config, WDF_NO_HANDLE);
+    status = WdfDriverCreate(DriverObject, RegistryPath,
+                             WDF_NO_OBJECT_ATTRIBUTES, &config, &driver);
+    if (NT_SUCCESS(status)) {
+        NxDriverValue(driver, L"NXEntry", 5u);
+    }
+    return status;
 }
 
 NTSTATUS
@@ -163,7 +219,7 @@ NxEvtDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT DeviceInit)
     WDFDEVICE device;
     NTSTATUS status;
 
-    UNREFERENCED_PARAMETER(Driver);
+    NxDriverValue(Driver, L"NXAdd", 1u);
 
     WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&pnp_callbacks);
     pnp_callbacks.EvtDevicePrepareHardware = NxEvtDevicePrepareHardware;
@@ -177,6 +233,7 @@ NxEvtDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT DeviceInit)
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attributes, NxDeviceContext);
     status = WdfDeviceCreate(&DeviceInit, &attributes, &device);
     if (!NT_SUCCESS(status)) {
+        NxDriverValue(Driver, L"NXStatus", (ULONG)status);
         return status;
     }
 
@@ -184,7 +241,8 @@ NxEvtDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT DeviceInit)
     RtlZeroMemory(context, sizeof(*context));
     context->Device = device;
     NxReadDeviceSettings(device, context);
-    NxDiagValue(context, L"NXDiagnosticVersion", 3u);
+    NxSelectHardwareMode(device, context);
+    NxDiagValue(context, L"NXDiagnosticVersion", 5u);
     NxDiagValue(context, L"NXPollingMode", context->PollingMode);
     NxDiagStage(context, 1u, STATUS_SUCCESS);
 
@@ -194,6 +252,7 @@ NxEvtDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT DeviceInit)
     idle_settings.Enabled = WdfFalse;
     status = WdfDeviceAssignS0IdleSettings(device, &idle_settings);
     if (!NT_SUCCESS(status)) {
+        NxDiagStage(context, 1u, status);
         return status;
     }
 
@@ -213,6 +272,7 @@ NxEvtDevicePrepareHardware(_In_ WDFDEVICE Device,
     NTSTATUS status;
     PHYSICAL_ADDRESS reset_pin = { 0 };
     PHYSICAL_ADDRESS irq_pin = { 0 };
+    PHYSICAL_ADDRESS spi_pins = { 0 };
 
     UNREFERENCED_PARAMETER(ResourcesRaw);
 
@@ -240,6 +300,11 @@ NxEvtDevicePrepareHardware(_In_ WDFDEVICE Device,
                            NX809J_QUP4_MINIMUM_SIZE) {
                 context->WrapperPhysicalAddress = descriptor->u.Memory.Start;
                 context->WrapperLength = descriptor->u.Memory.Length;
+            } else if (context->PollingId && start == NX809J_SPI_PIN_BASE &&
+                       descriptor->u.Memory.Length == NX809J_SPI_PIN_SIZE &&
+                       descriptor->ShareDisposition != CmResourceShareShared &&
+                       (descriptor->Flags & CM_RESOURCE_MEMORY_READ_ONLY) == 0u) {
+                spi_pins = descriptor->u.Memory.Start;
             } else if (context->PollingMode &&
                        descriptor->u.Memory.Length == NX809J_PIN_PAGE_SIZE) {
                 if (start == NX809J_RESET_PIN_BASE) {
@@ -276,6 +341,9 @@ NxEvtDevicePrepareHardware(_In_ WDFDEVICE Device,
 
     NxDiagValue(context, L"NXSeLength", context->SeLength);
     NxDiagValue(context, L"NXWrapperLength", context->WrapperLength);
+    NxDiagValue(context, L"NXSoftMap", spi_pins.QuadPart ? 1u : 0u);
+    NxDiagValue(context, L"NXPins", (reset_pin.QuadPart ? 1u : 0u) |
+                                   (irq_pin.QuadPart ? 2u : 0u));
     NxDiagStage(context, 3u, STATUS_DEVICE_CONFIGURATION_ERROR);
     if (context->PollingMode) {
         if (reset_pin.QuadPart == 0 || irq_pin.QuadPart == 0 || context->SeLength == 0u) {
@@ -291,6 +359,7 @@ NxEvtDevicePrepareHardware(_In_ WDFDEVICE Device,
             context->SePhysicalAddress, context->SeLength,
             PAGE_READWRITE | PAGE_NOCACHE);
         if (context->SeBase == NULL) {
+            NxDiagStage(context, 3u, STATUS_INSUFFICIENT_RESOURCES);
             return STATUS_INSUFFICIENT_RESOURCES;
         }
         if (context->WrapperLength != 0u) {
@@ -298,6 +367,7 @@ NxEvtDevicePrepareHardware(_In_ WDFDEVICE Device,
                 context->WrapperPhysicalAddress, context->WrapperLength,
                 PAGE_READWRITE | PAGE_NOCACHE);
             if (context->WrapperBase == NULL) {
+                NxDiagStage(context, 3u, STATUS_INSUFFICIENT_RESOURCES);
                 NxUnmapRegisters(context);
                 return STATUS_INSUFFICIENT_RESOURCES;
             }
@@ -309,23 +379,36 @@ NxEvtDevicePrepareHardware(_In_ WDFDEVICE Device,
                                       context->SpbConnectionId);
         if (!NT_SUCCESS(status)) {
             context->BusBackend = NxBusBackendNone;
+            NxDiagStage(context, 3u, status);
             return status;
         }
         context->SpbTargetOpen = TRUE;
     }
 
     if (context->PollingMode) {
+        if (spi_pins.QuadPart != 0) {
+            context->SpiPinBase = (PUCHAR)MmMapIoSpaceEx(
+                spi_pins, NX809J_SPI_PIN_SIZE, PAGE_READWRITE | PAGE_NOCACHE);
+            if (context->SpiPinBase == NULL) {
+                NxDiagStage(context, 3u, STATUS_INSUFFICIENT_RESOURCES);
+                NxCloseHardware(context);
+                return STATUS_INSUFFICIENT_RESOURCES;
+            }
+            NxDiagValue(context, L"NXSoftMap", 2u);
+        }
         context->ResetPinBase = (PUCHAR)MmMapIoSpaceEx(reset_pin, NX809J_PIN_PAGE_SIZE,
                                                       PAGE_READWRITE | PAGE_NOCACHE);
         context->IrqPinBase = (PUCHAR)MmMapIoSpaceEx(irq_pin, NX809J_PIN_PAGE_SIZE,
                                                     PAGE_READWRITE | PAGE_NOCACHE);
         if (context->ResetPinBase == NULL || context->IrqPinBase == NULL) {
+            NxDiagStage(context, 3u, STATUS_INSUFFICIENT_RESOURCES);
             NxCloseHardware(context);
             return STATUS_INSUFFICIENT_RESOURCES;
         }
     } else {
         status = NxOpenResourceTarget(context->ResetTarget, context->ResetConnectionId);
         if (!NT_SUCCESS(status)) {
+            NxDiagStage(context, 3u, status);
             NxCloseHardware(context);
             return status;
         }
@@ -374,6 +457,8 @@ NxEvtDeviceD0Entry(_In_ WDFDEVICE Device,
     status = NxControllerStart(context);
     if (!NT_SUCCESS(status)) {
         NxDiagValue(context, L"NXStatus", (ULONG)status);
+        NxDiagValue(context, L"NXHeader", context->LastHeader);
+        NxRestorePollingPins(context);
     }
     context->Powered = NT_SUCCESS(status);
     if (!NT_SUCCESS(status)) {
@@ -406,6 +491,7 @@ NxEvtDeviceD0Exit(_In_ WDFDEVICE Device,
         WdfTimerStop(context->PollTimer, TRUE);
     }
     NxControllerStop(context);
+    NxRestorePollingPins(context);
     (void)NxVhfSubmitRelease(context);
     if (context->BusBackend == NxBusBackendGeniMmio) {
         NxGeniShutdown(context);
@@ -446,13 +532,36 @@ NxEvtPollTimer(_In_ WDFTIMER Timer)
 
     WdfWaitLockAcquire(context->IoLock, NULL);
     if (context->Powered && context->ControllerReady) {
+        ++context->Polls;
         for (i = 0; i < 4u && NxPollIrqAsserted(context); ++i) {
             SynaTcmMessage message;
-            if (!NT_SUCCESS(NxReadWireMessage(context, &message))) {
+            NTSTATUS status;
+            ++context->IrqReads;
+            status = NxReadWireMessage(context, &message);
+            if (!NT_SUCCESS(status)) {
+                ++context->BusErrors;
+                context->LastBusError = (ULONG)status;
                 delay = 80u;
                 break;
             }
             NxProcessMessage(context, &message);
+        }
+        /* Never write the registry per finger, interrupt or SPI transaction. */
+        if (KeQueryInterruptTime() >= context->NextSnapshot) {
+            context->NextSnapshot = KeQueryInterruptTime() + 20000000ull;
+            NxDiagValue(context, L"NXPolls", context->Polls);
+            NxDiagValue(context, L"NXIrqReads", context->IrqReads);
+            NxDiagValue(context, L"NXHeader", context->LastHeader);
+            NxDiagValue(context, L"NXBusErrors", context->BusErrors);
+            NxDiagValue(context, L"NXBusError", context->LastBusError);
+            NxDiagValue(context, L"NXFrames", context->TouchFrames);
+            NxDiagValue(context, L"NXParseErrors", context->ParseErrors);
+            NxDiagValue(context, L"NXParseError", context->LastParseError);
+            NxDiagValue(context, L"NXContacts", context->ContactFrames);
+            NxDiagValue(context, L"NXLastXY", context->LastContact);
+            if (context->DiagFirstSubmit) {
+                NxDiagValue(context, L"NXHid", context->LastHidStatus);
+            }
         }
         WdfTimerStart(Timer, WDF_REL_TIMEOUT_IN_MS(delay));
     }

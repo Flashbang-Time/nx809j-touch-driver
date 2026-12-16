@@ -25,6 +25,7 @@ for source in driver/{driver,controller,transport,geni,hid}.c protocol/{syna_tcm
     object="build-arm64/$(basename "${source%.c}").obj"
     "$cc" --target=aarch64-pc-windows-msvc /nologo /c /kernel /O2 /GS /W3 /WX \
         /D_ARM64_ /DWINVER=0x0A00 /D_WIN32_WINNT=0x0A00 /DNTDDI_VERSION=0x0A000008 \
+        /DKMDF_VERSION_MAJOR=1 /DKMDF_VERSION_MINOR=31 /DKMDF_MINIMUM_VERSION_REQUIRED=31 \
         "/imsvc$wdk/Include/$version/km" "/imsvc$wdk/Include/$version/km/crt" \
         "/imsvc$wdk/Include/$version/shared" \
         "/imsvc$wdf_headers" /imsvcbuild-arm64 "/imsvc$sdk/Include/$version/shared" \
@@ -35,7 +36,7 @@ done
 
 km_lib="$wdk/Lib/$version/km/ARM64"
 wdf_lib="$wdk/Lib/wdf/kmdf/ARM64/$kmdf"
-"$link" /nologo /machine:arm64 /driver /subsystem:native /nodefaultlib /release \
+"$link" /nologo /machine:arm64 /driver /subsystem:native,10.00 /nodefaultlib /release /tsaware:no \
     /entry:FxDriverEntry /out:build-arm64/NxSynaTouch.sys "${objects[@]}" \
     "$wdf_lib/wdfdriverentry.lib" "$wdf_lib/wdfldr.lib" "$km_lib/vhfkm.lib" \
     "$km_lib/ntoskrnl.lib" "$km_lib/hal.lib" "$km_lib/bufferoverflowfastfailk.lib" \
