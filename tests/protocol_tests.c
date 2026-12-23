@@ -155,6 +155,87 @@ TestStockTouchAndRelease(void)
 }
 
 static void
+TestPanelRange(void)
+{
+    SynaApplicationInfo panel = {0};
+    SynaTouchFrame frame = {0};
+    NxHidTouchReport report, last = {0};
+    frame.contacts[0].classification = 1;
+    frame.contacts[0].x = 0x149;
+    frame.contacts[0].y = 0x35ab;
+    SynaHidMapPanel(&frame, &panel, &report);
+    assert(report.contacts[0].x == 0x149 && report.contacts[0].y == 2687);
+    panel.max_x = 12159;
+    panel.max_y = 26879;
+    SynaHidMapPanel(&frame, &panel, &report);
+    assert(report.contacts[0].x == 33 && report.contacts[0].y == 1373);
+    assert(frame.contacts[0].y == 0x35ab);
+    frame.contacts[3].classification = 2;
+    frame.contacts[3].index = 3;
+    frame.contacts[3].x = UINT32_MAX;
+    frame.contacts[3].y = UINT32_MAX;
+    for (unsigned i = 0; i <= panel.max_y; ++i) {
+        frame.contacts[0].x = i;
+        frame.contacts[0].y = i;
+        SynaHidMapPanel(&frame, &panel, &report);
+        assert(report.contact_count == 2 && report.contacts[1].contact_id == 3);
+        assert(report.contacts[1].x == 1215 && report.contacts[1].y == 2687);
+        assert(report.contacts[0].x >= last.contacts[0].x);
+        assert(report.contacts[0].x <= last.contacts[0].x + 1);
+        assert(report.contacts[0].y >= last.contacts[0].y);
+        assert(report.contacts[0].y <= last.contacts[0].y + 1);
+        if (i == 0) assert(!report.contacts[0].x && !report.contacts[0].y);
+        if (i == panel.max_x) assert(report.contacts[0].x == 1215);
+        last = report;
+    }
+    assert(last.contacts[0].y == 2687);
+    frame.contacts[0].classification = 0;
+    SynaHidMapPanel(&frame, &panel, &report);
+    SynaHidAppendReleases(&last, &report);
+    assert(report.contact_count == 2 && report.contacts[1].contact_id == 0);
+    assert(report.contacts[1].flags == NX_TOUCH_FLAG_CONFIDENCE);
+    assert(report.contacts[1].x == 1215 && report.contacts[1].y == 2687);
+    panel.max_x = 1215;
+    panel.max_y = 2687;
+    frame.contacts[3].x = 800;
+    frame.contacts[3].y = 1289;
+    SynaHidMapPanel(&frame, &panel, &report);
+    assert(report.contacts[0].x == 800 && report.contacts[0].y == 1289);
+}
+
+static void
+TestAbsoluteMouse(void)
+{
+    NxHidTouchReport frame = {0};
+    NxHidMouseReport mouse;
+    SynaPointerState state = {0};
+    assert(sizeof(mouse) == 6);
+    assert(!SynaHidMouseStep(&state, &frame, &mouse));
+    frame.contact_count = 1;
+    frame.contacts[0] = (NxHidContact){3, 5, 0, 0};
+    assert(SynaHidMouseStep(&state, &frame, &mouse));
+    assert(mouse.report_id == 3 && mouse.buttons == 1 && !mouse.x && !mouse.y);
+    frame.contact_count = 2;
+    frame.contacts[0] = (NxHidContact){3, 2, 300, 1000};
+    frame.contacts[1] = (NxHidContact){3, 5, 1215, 2687};
+    assert(SynaHidMouseStep(&state, &frame, &mouse));
+    assert(mouse.buttons == 1 && mouse.x == 32767 && mouse.y == 32767);
+    frame.contact_count = 1;
+    assert(SynaHidMouseStep(&state, &frame, &mouse));
+    assert(mouse.buttons == 0 && mouse.x == 32767 && mouse.y == 32767);
+    assert(!SynaHidMouseStep(&state, &frame, &mouse));
+    frame.contact_count = 0;
+    assert(!SynaHidMouseStep(&state, &frame, &mouse));
+    frame.contact_count = 1;
+    assert(SynaHidMouseStep(&state, &frame, &mouse));
+    assert(mouse.buttons == 1 && state.id == 2);
+    assert(mouse.x > 8000 && mouse.x < 8200 && mouse.y > 12000 && mouse.y < 12300);
+    frame.contact_count = 0;
+    assert(SynaHidMouseStep(&state, &frame, &mouse) && mouse.buttons == 0);
+    assert(!SynaHidMouseStep(&state, &frame, &mouse));
+}
+
+static void
 TestFailures(void)
 {
     const uint8_t bad_marker[] = { 0x00, 1, 0, 0, 0x5A };
@@ -215,6 +296,8 @@ main(void)
     TestInfoParsing();
     TestTouchParserAndHid();
     TestStockTouchAndRelease();
+    TestPanelRange();
+    TestAbsoluteMouse();
     TestFailures();
     TestMalformedFrames();
     puts("NX809J Synaptics protocol tests: PASS");

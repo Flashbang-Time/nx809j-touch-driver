@@ -16,24 +16,43 @@ NxSetPollingReset(_In_ NxDeviceContext *Context, _In_ BOOLEAN High)
     WRITE_REGISTER_ULONG(io, High ? value | NX_GPIO_IO_OUT : value & ~NX_GPIO_IO_OUT);
 }
 
-void
+NTSTATUS
 NxConfigurePollingPins(_In_ NxDeviceContext *Context)
 {
     volatile ULONG *reset = (volatile ULONG *)Context->ResetPinBase;
     volatile ULONG *irq = (volatile ULONG *)Context->IrqPinBase;
+    ULONG reset_control, irq_control, io;
+
+    Context->ResetLowIo = Context->ResetHighIo = MAXULONG;
+    Context->MisoIdle = Context->IrqSeen = 0u;
+    Context->LastHeader = 0u;
+    reset_control = READ_REGISTER_ULONG(reset);
+    irq_control = READ_REGISTER_ULONG(irq);
+    io = READ_REGISTER_ULONG((volatile ULONG *)(Context->ResetPinBase + NX_GPIO_IO));
+    if (reset_control == MAXULONG || irq_control == MAXULONG || io == MAXULONG ||
+        READ_REGISTER_ULONG((volatile ULONG *)(Context->IrqPinBase + NX_GPIO_IO)) == MAXULONG) {
+        return STATUS_DEVICE_HARDWARE_ERROR;
+    }
 
     if (!Context->SavedPins) {
-        Context->SavedResetControl = READ_REGISTER_ULONG(reset);
-        Context->SavedResetOutput = READ_REGISTER_ULONG(
-            (volatile ULONG *)(Context->ResetPinBase + NX_GPIO_IO)) & NX_GPIO_IO_OUT;
-        Context->SavedIrqControl = READ_REGISTER_ULONG(irq);
+        Context->SavedResetControl = reset_control;
+        Context->SavedResetOutput = io & NX_GPIO_IO_OUT;
+        Context->SavedIrqControl = irq_control;
         Context->SavedPins = TRUE;
     }
     NxSetPollingReset(Context, TRUE);
-    WRITE_REGISTER_ULONG(reset, (READ_REGISTER_ULONG(reset) & ~NX_GPIO_CONFIG_MASK) |
-                         NX_GPIO_CONFIG_8MA_PULLUP | NX_GPIO_CONFIG_OUTPUT);
-    WRITE_REGISTER_ULONG(irq, (READ_REGISTER_ULONG(irq) & ~NX_GPIO_CONFIG_MASK) |
-                         NX_GPIO_CONFIG_8MA_PULLUP);
+    WRITE_REGISTER_ULONG(reset, (reset_control & ~NX_GPIO_CONFIG_MASK) |
+                          NX_GPIO_CONFIG_8MA_PULLUP | NX_GPIO_CONFIG_OUTPUT);
+    WRITE_REGISTER_ULONG(irq, (irq_control & ~NX_GPIO_CONFIG_MASK) | NX_GPIO_CONFIG_8MA_PULLUP);
+    reset_control = READ_REGISTER_ULONG(reset);
+    irq_control = READ_REGISTER_ULONG(irq);
+    NxDiagValue(Context, L"NXRstControl", reset_control);
+    NxDiagValue(Context, L"NXIrqControl", irq_control);
+    if ((reset_control & NX_GPIO_CONFIG_MASK) != (NX_GPIO_CONFIG_8MA_PULLUP | NX_GPIO_CONFIG_OUTPUT) ||
+        (irq_control & NX_GPIO_CONFIG_MASK) != NX_GPIO_CONFIG_8MA_PULLUP) {
+        return STATUS_DEVICE_HARDWARE_ERROR;
+    }
+    return STATUS_SUCCESS;
 }
 
 void
@@ -62,6 +81,27 @@ NxDelayMilliseconds(_In_ ULONG Milliseconds)
     LARGE_INTEGER interval;
     interval.QuadPart = -((LONGLONG)Milliseconds * 10 * 1000);
     (void)KeDelayExecutionThread(KernelMode, FALSE, &interval);
+}
+
+/* Bit 0 means low observed, bit 1 high observed. No pull or direction
+ * changes. Sleep between samples at PASSIVE_LEVEL. Short pulses can be missed. */
+void
+NxWaitAfterReset(_In_ NxDeviceContext *Context, _In_ ULONG Milliseconds)
+{
+    ULONGLONG start = KeQueryInterruptTime();
+    ULONG i;
+    for (i = 0u; i <= Milliseconds; ++i) {
+        ULONG elapsed, remaining;
+        ULONG miso = READ_REGISTER_ULONG((volatile ULONG *)(Context->SpiPinBase + NX_GPIO_IO));
+        Context->MisoIdle |= 1u << (miso & NX_GPIO_IO_IN);
+        Context->IrqSeen |= NxPollIrqAsserted(Context) ? 1u : 2u;
+        elapsed = (ULONG)((KeQueryInterruptTime() - start) / 10000ull);
+        if (elapsed >= Milliseconds) {
+            break;
+        }
+        remaining = Milliseconds - elapsed;
+        NxDelayMilliseconds(remaining < 5u ? remaining : 5u);
+    }
 }
 
 NTSTATUS
@@ -180,7 +220,19 @@ NxSetResetPin(_In_ NxDeviceContext *Context, _In_ BOOLEAN High)
     WDF_REQUEST_SEND_OPTIONS options;
 
     if (Context->PollingMode) {
+        ULONG io;
         NxSetPollingReset(Context, High);
+        KeStallExecutionProcessor(2u);
+        io = READ_REGISTER_ULONG((volatile ULONG *)(Context->ResetPinBase + NX_GPIO_IO));
+        if (High) {
+            Context->ResetHighIo = io & 3u;
+        } else {
+            Context->ResetLowIo = io & 3u;
+        }
+        /* Bit 1 is the latch. Some parts do not mirror an output on bit 0. */
+        if (io == MAXULONG || (io & NX_GPIO_IO_OUT) != (High ? NX_GPIO_IO_OUT : 0u)) {
+            return STATUS_DEVICE_HARDWARE_ERROR;
+        }
         return STATUS_SUCCESS;
     }
 
@@ -245,4 +297,34 @@ NxReadWireMessage(_In_ NxDeviceContext *Context,
         Message);
     return parse_result == SYNA_RESULT_OK
          ? STATUS_SUCCESS : STATUS_DEVICE_PROTOCOL_ERROR;
+}
+
+/* The NX809J vendor module syna_tcm_v1_detect clocks 0x36 bytes in a
+ * single SPI transfer. Extra bytes past the frame are fill, never payload.
+ * A longer or malformed response falls back to the explicit IDENTIFY command. */
+NTSTATUS
+NxReadStartupMessage(_In_ NxDeviceContext *Context, _Out_ SynaTcmMessage *Message)
+{
+    const size_t burst = 54u;
+    size_t frame, i;
+    NTSTATUS status = NxBusRead(Context, Context->RxWire, burst);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+    Context->LastHeader = ((ULONG)Context->RxWire[0] << 24) |
+                          ((ULONG)Context->RxWire[1] << 16) |
+                          ((ULONG)Context->RxWire[2] << 8) | Context->RxWire[3];
+    for (i = 0u; i < burst; ++i) {
+        if (Context->RxWire[i] == SYNA_TCM_MESSAGE_MARKER) {
+            break;
+        }
+    }
+    NxDiagValue(Context, L"NXMarkerOffset", (ULONG)i);
+    frame = SYNA_TCM_MESSAGE_HEADER_SIZE + 1u + (size_t)Context->RxWire[2] +
+            ((size_t)Context->RxWire[3] << 8);
+    if (i != 0u || frame > burst ||
+        SynaTcmDecodeMessage(Context->RxWire, frame, Message) != SYNA_RESULT_OK) {
+        return STATUS_DEVICE_PROTOCOL_ERROR;
+    }
+    return STATUS_SUCCESS;
 }

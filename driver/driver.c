@@ -109,6 +109,24 @@ NxSelectHardwareMode(_In_ WDFDEVICE Device, _Inout_ NxDeviceContext *Context)
     }
 }
 
+/* Only the WinPE package opts in. Publish a single HID collection so that
+ * one tap can never be delivered as both a touch and a mouse click. */
+static BOOLEAN
+NxUseMouseMode(_In_ WDFDEVICE Device)
+{
+    WDFKEY key;
+    ULONG mode = 0;
+    UNICODE_STRING name = RTL_CONSTANT_STRING(L"MouseMode");
+    if (NT_SUCCESS(WdfDriverOpenParametersRegistryKey(
+            WdfDeviceGetDriver(Device), KEY_QUERY_VALUE,
+            WDF_NO_OBJECT_ATTRIBUTES, &key))) {
+        NTSTATUS status = WdfRegistryQueryULong(key, &name, &mode);
+        WdfRegistryClose(key);
+        return NT_SUCCESS(status) && mode == 1u;
+    }
+    return FALSE;
+}
+
 static NTSTATUS
 NxCreateDeviceObjects(_In_ WDFDEVICE Device, _Inout_ NxDeviceContext *Context)
 {
@@ -204,7 +222,7 @@ DriverEntry(_In_ PDRIVER_OBJECT DriverObject,
     status = WdfDriverCreate(DriverObject, RegistryPath,
                              WDF_NO_OBJECT_ATTRIBUTES, &config, &driver);
     if (NT_SUCCESS(status)) {
-        NxDriverValue(driver, L"NXEntry", 5u);
+        NxDriverValue(driver, L"NXEntry", 7u);
     }
     return status;
 }
@@ -242,7 +260,9 @@ NxEvtDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT DeviceInit)
     context->Device = device;
     NxReadDeviceSettings(device, context);
     NxSelectHardwareMode(device, context);
-    NxDiagValue(context, L"NXDiagnosticVersion", 5u);
+    context->MouseMode = context->PollingId && NxUseMouseMode(device);
+    NxDiagValue(context, L"NXMouseMode", context->MouseMode);
+    NxDiagValue(context, L"NXDiagnosticVersion", 7u);
     NxDiagValue(context, L"NXPollingMode", context->PollingMode);
     NxDiagStage(context, 1u, STATUS_SUCCESS);
 
@@ -452,9 +472,25 @@ NxEvtDeviceD0Entry(_In_ WDFDEVICE Device,
         }
     }
     if (context->PollingMode) {
-        NxConfigurePollingPins(context);
+        NxDiagStage(context, 12u, STATUS_SUCCESS);
+        status = NxConfigurePollingPins(context);
+    } else {
+        status = STATUS_SUCCESS;
     }
-    status = NxControllerStart(context);
+    if (NT_SUCCESS(status)) {
+        status = NxControllerStart(context);
+    }
+    if (context->SoftSpiActive) {
+        /* Commit the measurements outside of all reset and transfer timing. */
+        NxDiagValue(context, L"NXRstLow", context->ResetLowIo);
+        NxDiagValue(context, L"NXRstHigh", context->ResetHighIo);
+        NxDiagValue(context, L"NXIrqSeen", context->IrqSeen);
+        NxDiagValue(context, L"NXIdleMiso", context->MisoIdle);
+        NxDiagValue(context, L"NXRxLevels", context->MisoSeen);
+        NxDiagValue(context, L"NXRxBytes", context->MisoBytes);
+        NxDiagValue(context, L"NXPadLow", context->SpiPadsLow);
+        NxDiagValue(context, L"NXPadHigh", context->SpiPadsHigh);
+    }
     if (!NT_SUCCESS(status)) {
         NxDiagValue(context, L"NXStatus", (ULONG)status);
         NxDiagValue(context, L"NXHeader", context->LastHeader);
@@ -559,6 +595,11 @@ NxEvtPollTimer(_In_ WDFTIMER Timer)
             NxDiagValue(context, L"NXParseError", context->LastParseError);
             NxDiagValue(context, L"NXContacts", context->ContactFrames);
             NxDiagValue(context, L"NXLastXY", context->LastContact);
+            NxDiagValue(context, L"NXHidXY", context->LastHidXY);
+            NxDiagValue(context, L"NXActive", context->MouseMode ?
+                        context->Pointer.pressed : context->LastTouchReport.contact_count);
+            NxDiagValue(context, L"NXReleases", context->Releases);
+            NxDiagValue(context, L"NXFeatures", (ULONG)context->FeatureReads);
             if (context->DiagFirstSubmit) {
                 NxDiagValue(context, L"NXHid", context->LastHidStatus);
             }

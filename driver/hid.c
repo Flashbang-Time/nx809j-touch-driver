@@ -78,6 +78,20 @@ static UCHAR NxTouchReportDescriptor[] = {
     0xC0                                /* End Collection */
 };
 
+static UCHAR NxMouseReportDescriptor[] = {
+    0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, /* Desktop mouse */
+    0x85, NX809J_MOUSE_REPORT_ID,
+    0x09, 0x01, 0xA1, 0x00,             /* Physical pointer */
+    0x05, 0x09, 0x19, 0x01, 0x29, 0x03, /* Three buttons */
+    0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x03, 0x81, 0x02,
+    0x75, 0x05, 0x95, 0x01, 0x81, 0x03, /* Five padding bits */
+    0x05, 0x01, 0x09, 0x30, 0x09, 0x31, /* Absolute X and Y */
+    0x15, 0x00, 0x26, 0xFF, 0x7F,
+    0x75, 0x10, 0x95, 0x02, 0x81, 0x02,
+    0xC0, 0xC0
+};
+C_ASSERT(sizeof(NxHidMouseReport) == 6);
+
 NTSTATUS
 NxVhfCreate(_In_ NxDeviceContext *Context)
 {
@@ -86,13 +100,16 @@ NxVhfCreate(_In_ NxDeviceContext *Context)
 
     VHF_CONFIG_INIT(&config,
                     WdfDeviceWdmGetDeviceObject(Context->Device),
-                    (USHORT)sizeof(NxTouchReportDescriptor),
-                    NxTouchReportDescriptor);
+                    (USHORT)(Context->MouseMode ? sizeof(NxMouseReportDescriptor) :
+                             sizeof(NxTouchReportDescriptor)),
+                    Context->MouseMode ? NxMouseReportDescriptor : NxTouchReportDescriptor);
     config.VhfClientContext = Context;
     config.VendorID = 0x2C17; /* ZTE */
-    config.ProductID = 0x8091;
+    config.ProductID = Context->MouseMode ? 0x8092 : 0x8091;
     config.VersionNumber = 0x0001;
-    config.EvtVhfAsyncOperationGetFeature = NxEvtVhfGetFeature;
+    if (!Context->MouseMode) {
+        config.EvtVhfAsyncOperationGetFeature = NxEvtVhfGetFeature;
+    }
 
     status = VhfCreate(&config, &Context->VhfHandle);
     if (!NT_SUCCESS(status)) {
@@ -124,7 +141,7 @@ NxEvtVhfGetFeature(_In_ PVOID VhfClientContext,
 {
     NTSTATUS status = STATUS_INVALID_DEVICE_REQUEST;
 
-    UNREFERENCED_PARAMETER(VhfClientContext);
+    NxDeviceContext *context = (NxDeviceContext *)VhfClientContext;
     UNREFERENCED_PARAMETER(VhfOperationContext);
 
     if (HidTransferPacket != NULL &&
@@ -135,6 +152,7 @@ NxEvtVhfGetFeature(_In_ PVOID VhfClientContext,
             (NxHidMaximumCountReport *)HidTransferPacket->reportBuffer;
         report->report_id = NX809J_MAX_COUNT_REPORT_ID;
         report->maximum_count = SYNA_TCM_MAX_CONTACTS;
+        InterlockedIncrement(&context->FeatureReads);
         status = STATUS_SUCCESS;
     }
 
@@ -153,10 +171,27 @@ NxVhfSubmitFrame(_In_ NxDeviceContext *Context,
     if (Context->VhfHandle == NULL) {
         return STATUS_DEVICE_NOT_READY;
     }
-    SynaHidBuildTouchReport(Frame,
-                            NX809J_LOGICAL_MAX_X,
-                            NX809J_LOGICAL_MAX_Y,
-                            &active);
+    SynaHidMapPanel(Frame, &Context->ApplicationInfo, &active);
+    if (Context->MouseMode) {
+        SynaPointerState next = Context->Pointer;
+        NxHidMouseReport mouse;
+        if (!SynaHidMouseStep(&next, &active, &mouse)) {
+            Context->Pointer = next;
+            return STATUS_SUCCESS;
+        }
+        packet.reportBuffer = (PUCHAR)&mouse;
+        packet.reportBufferLen = sizeof(mouse);
+        packet.reportId = mouse.report_id;
+        status = VhfReadReportSubmit(Context->VhfHandle, &packet);
+        if (NT_SUCCESS(status)) {
+            if (!next.pressed) {
+                ++Context->Releases;
+            }
+            Context->LastHidXY = ((ULONG)next.x << 16) | next.y;
+            Context->Pointer = next;
+        }
+        return status;
+    }
     active.scan_time = (uint16_t)(KeQueryInterruptTime() / 1000u);
     report = active;
     SynaHidAppendReleases(&Context->LastTouchReport, &report);
@@ -165,6 +200,10 @@ NxVhfSubmitFrame(_In_ NxDeviceContext *Context,
     packet.reportId = NX809J_TOUCH_REPORT_ID;
     status = VhfReadReportSubmit(Context->VhfHandle, &packet);
     if (NT_SUCCESS(status)) {
+        if (active.contact_count) {
+            Context->LastHidXY = ((ULONG)active.contacts[0].x << 16) | active.contacts[0].y;
+        }
+        Context->Releases += report.contact_count - active.contact_count;
         Context->LastTouchReport = active;
     }
     return status;

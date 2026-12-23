@@ -153,7 +153,8 @@ NxGetControllerInformation(_In_ NxDeviceContext *Context)
         NxDiagValue(Context, L"NXIrqAfterReset", NxPollIrqAsserted(Context));
     }
     Context->LastHeader = 0u;
-    status = NxReadWireMessage(Context, &startup);
+    status = Context->SoftSpiActive ? NxReadStartupMessage(Context, &startup)
+                                    : NxReadWireMessage(Context, &startup);
     NxDiagValue(Context, L"NXFirstHeader", Context->LastHeader);
     NxDiagValue(Context, L"NXStartupReadStatus", (ULONG)status);
     if (NT_SUCCESS(status)) { NxDiagValue(Context, L"NXStartupMessage", startup.code); }
@@ -163,6 +164,11 @@ NxGetControllerInformation(_In_ NxDeviceContext *Context)
                                             startup.payload_length,
                                             &Context->Identification);
     } else {
+        if (Context->SoftSpiActive && !NT_SUCCESS(status)) {
+            /* Leave the full device-tree reset interval before the first
+             * command if the earlier vendor-style burst saw no valid frame. */
+            NxDelayMilliseconds(120u);
+        }
         status = NxIssueCommand(Context, SYNA_CMD_IDENTIFY, NULL, 0,
                                 response, sizeof(response), &response_length);
         if (!NT_SUCCESS(status)) {
@@ -197,6 +203,9 @@ NxGetControllerInformation(_In_ NxDeviceContext *Context)
         NxDiagValue(Context, L"NXAppStatus", Context->ApplicationInfo.status);
         switch (Context->ApplicationInfo.status) {
         case 0: /* Ready */
+            NxDiagValue(Context, L"NXRawMax",
+                        ((ULONG)Context->ApplicationInfo.max_x << 16) |
+                        Context->ApplicationInfo.max_y);
             return STATUS_SUCCESS;
         case 1: /* Booting */
         case 2: /* Updating */
@@ -284,8 +293,12 @@ NxControllerStart(_In_ NxDeviceContext *Context)
     if (!NT_SUCCESS(status)) {
         return status;
     }
-    NxDelayMilliseconds(200u);
-
+    if (Context->SoftSpiActive) {
+        /* Stock syna_spi_hw_reset waits 80 ms after release. */
+        NxWaitAfterReset(Context, 80u);
+    } else {
+        NxDelayMilliseconds(200u);
+    }
     NxDiagStage(Context, 30u, STATUS_SUCCESS);
     status = NxGetControllerInformation(Context);
     if (!NT_SUCCESS(status)) {

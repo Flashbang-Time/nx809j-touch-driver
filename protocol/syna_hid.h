@@ -6,6 +6,7 @@
 
 #define NX809J_TOUCH_REPORT_ID       1u
 #define NX809J_MAX_COUNT_REPORT_ID   2u
+#define NX809J_MOUSE_REPORT_ID       3u
 #define NX809J_LOGICAL_MAX_X         1215u
 #define NX809J_LOGICAL_MAX_Y         2687u
 
@@ -31,12 +32,33 @@ typedef struct NxHidMaximumCountReport {
     uint8_t report_id;
     uint8_t maximum_count;
 } NxHidMaximumCountReport;
+
+typedef struct NxHidMouseReport {
+    uint8_t report_id;
+    uint8_t buttons;
+    uint16_t x;
+    uint16_t y;
+} NxHidMouseReport;
 #pragma pack(pop)
+
+typedef struct SynaPointerState {
+    uint8_t pressed;
+    uint8_t id;
+    uint8_t wait_for_lift;
+    uint16_t x;
+    uint16_t y;
+} SynaPointerState;
+
+int SynaHidMouseStep(SynaPointerState *state, const NxHidTouchReport *active,
+                     NxHidMouseReport *report);
 
 void SynaHidBuildTouchReport(const SynaTouchFrame *frame,
                              uint16_t logical_max_x,
                              uint16_t logical_max_y,
                              NxHidTouchReport *report);
+void SynaHidMapPanel(const SynaTouchFrame *frame,
+                     const SynaApplicationInfo *panel,
+                     NxHidTouchReport *report);
 void SynaHidAppendReleases(const NxHidTouchReport *previous,
                           NxHidTouchReport *report);
 

@@ -10,6 +10,12 @@ Keep changes on the phone's PE media or development installation; do not acciden
 
 The existing NX809J deployment setup imports its package certificate at startup. That helper and its certificate are not shipped here: a fresh build needs its own matching signing/deployment setup.
 
+## WinPE input mode
+
+The source INF sets the driver parameter `MouseMode` to 0 for native touch. For the 0.5.7 PE package change the final DWORD on that line to 1 **before** creating and signing the catalog. This affects the ZTE0002 polling device only. A missing setting selects native touch. Mode 1 publishes one absolute mouse, PID 8092. It follows the original contact ID until lift, releases there and waits for all other fingers to lift before a new drag. Native touch uses PID 8091. A boot uses only one of these devices.
+
+The WinPE test window counts messages delivered to the window. In mouse mode check the Mouse row and both tap targets. Zero native touch events are expected in that mode. With an actual finger, confirm that the line follows the finger and that lifting stops drawing.
+
 ## Read the actual failure
 
 - Code 52 (`CM_PROB_UNSIGNED_DRIVER`): check the signature, certificate and boot policy first.
@@ -24,7 +30,7 @@ The diagnostic build writes best-effort DWORDs below:
 HKLM\SYSTEM\CurrentControlSet\Services\NxSynaTouch\Parameters
 ```
 
-In 0.5.0 the package, entry and diagnostic versions are 5. `NXAdd` records entry into device creation. Look at PnP status first if these are missing. `NXStage` and `NXStatus` track startup and NTSTATUS. Registry output displays DWORDs in hexadecimal.
+In 0.5.7 the package and entry markers are both 7. `NXAdd` records entry into device creation. Look at PnP status first if these are missing. `NXStage` and `NXStatus` track startup and NTSTATUS. Registry output displays DWORDs in hexadecimal.
 
 | NXStage (hex) | Meaning |
 | --- | --- |
@@ -35,6 +41,7 @@ In 0.5.0 the package, entry and diagnostic versions are 5. `NXAdd` records entry
 | `5` | VHF creation returned |
 | `A` | Entering GENI initialization |
 | `B` | Bus selection and setup returned |
+| `C` | Checking reset and IRQ pin controls |
 | `14` | Reset sequence |
 | `1E` | Identification |
 | `1F` | Identification parsed |
@@ -59,11 +66,20 @@ The polling path also publishes a snapshot about every two seconds. Counters acc
 | `NXOldMux`, `NXPinReadback` | Original mux nibbles (GPIO48 lowest). Output latch mask should be A, with MOSI and CS high. This cannot verify voltage at the panel. |
 | `NXBadPin`, `NXPinControl`, `NXGeniState` | Pin index in hex, control value if rejected and GENI status before switching. |
 | `NXIrqAfterReset`, `NXFirstHeader` | 1 for IRQ asserted after reset. Check the first header against the latest. An A5 marker alone does not establish a valid ID. |
+| `NXRstLow`, `NXRstHigh` | GPIO66 IO bits after reset assertion and release. Bit 1 is the output latch and bit 0 is the input sample. Expect 0 and 3 if it mirrors. FFFFFFFF means unsampled. |
+| `NXIrqSeen`, `NXIdleMiso` | Levels sampled during the 80 ms wait after reset. 1 low only, 2 high only, 3 both, 0 no samples. IRQ is active low. Brief pulses can be missed. |
+| `NXRxLevels`, `NXRxBytes` | Same level codes for MISO bits clocked in during startup, plus the number of whole bytes sampled. |
+| `NXPadLow`, `NXPadHigh` | Output pad input samples during startup. MOSI 2, clock 4, CS 8. E/E means both states were observed on all three. Some pads may not mirror outputs. |
+| `NXMarkerOffset` | Offset of the first A5 in the 54-byte burst. Zero is expected, 0x36 means absent. Only complete frames starting at byte zero with valid padding are decoded. |
 | `NXHeader` | Most recent four received header bytes in wire order. A TouchComm marker is A5. Zero before any successful bus read is inconclusive. |
 | `NXPolls`, `NXIrqReads` | Timer ticks and reads attempted while the IRQ pin was low. An unchanged IRQ counter while dragging warrants checking GPIO158 and controller power. |
 | `NXBusErrors`, `NXBusError` | Read failures and most recent failing NTSTATUS in polling. |
 | `NXFrames`, `NXParseErrors`, `NXParseError` | Touch reports, failed parses and last parser error magnitude. |
 | `NXContacts`, `NXLastXY` | Frames with a finger or glove and the last such frame's first position. X occupies the upper 16 bits and Y the lower 16. |
 | `NXHid` | Latest submission status, including empty frames. Zero alone cannot prove that the shell responded. |
+| `NXRawMax`, `NXHidXY` | Controller maxima and last successfully submitted first position. X is in the upper 16 bits. Compare against `NXLastXY` during a single-finger drag. A zero maximum leaves that axis in the old pixel range. |
+| `NXActive`, `NXReleases` | Current tip count in the last successful submission and cumulative lifted contacts. A quick tap can fall between snapshots. |
+| `NXFeatures` | Successful replies to maximum contact count requests. Only used for native touch. |
+| `NXMouseMode` | 1 for the one-finger mouse. NXHidXY shows the mapped panel point before conversion to the absolute mouse range 0..32767. NXActive is then 0 or 1. |
 
 For a report, include the Windows build, firmware version, ACPI ID, device problem code/status, and available `NX*` values. Say whether the panel was touched, whether a HID touchscreen appeared, and whether any contact response occurred.

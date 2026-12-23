@@ -14,7 +14,19 @@ These are the contracts implemented in the source, not a claim that every regist
 | GPIO SPI | GPIO48 MISO, 49 MOSI, 50 clock, 51 CS0. One assigned range at `0x0F130000` of length `0x4000` |
 | Pin page size | `0x1000` |
 | Power | Handoff must preserve the 1.8 V L4B and 3.2 V L14B rails |
-| HID bounds | X `0..1215`, Y `0..2687`; orientation needs testing |
+| Mapped panel coordinates | X `0..1215`, Y `0..2687`. Mouse mode then maps both axes to `0..32767`. Orientation needs testing. |
+
+## What stock does at startup
+
+The recovery tree links `vdd-supply` to `pmh0101_l4` (1,800,000 uV) and `avdd-supply` to `pmh0101_l14` (3,200,000 uV). The display also references L4 as TVDD. In the stock XBL configuration both resources are on bus 0, SID 1, with zero-based LDO indices 3 and 13. Display output alone tells us little about L14. A preboot status query only describes the instant of the query.
+
+In the stock `zte_tpd.ko`, `syna_dev_connect` powers the controller before reset. `syna_spi_hw_reset` waits 80 ms after releasing reset. The detection path calls `syna_tcm_v1_detect`, which requests 54 bytes in the first SPI read. The software SPI path follows this timing and transfer size in 0.5.1. On a failed burst it waits another 120 ms before issuing IDENTIFY. The driver leaves both regulators under firmware control.
+
+## Results on the NX809J
+
+UEFI 0.5.6 reported both regulators enabled and ready. GPIO48–51 each advertised eGPIO and needed the local path selected. With that routing retained, both UEFI and WinPE read header `A5 10 1C 00`. The ID report showed application mode 1. This was the first setup that delivered finger frames in PE.
+
+The stock `zte_tpd.ko` reads maximum X and Y from offsets 32 and 34 of application info. Its input setup uses those values for the axes. One branch of the touch handler divides positions by ten for boot mode 4. We keep the original coordinates and use the controller's maxima to scale them into the fixed HID descriptor. The exact maxima and orientation still need checking on the phone.
 
 ## Firmware interface
 

@@ -31,6 +31,7 @@ typedef struct {
     ULONG SeLength, GeniTxFifoDepth, GeniRxFifoDepth, GeniFifoWidthBits;
     ULONG GeniClockDivider, GeniClockSelect, GeniReady;
     ULONG SoftSpiActive, SpiPinsTouched, PollingId, PollingMode;
+    ULONG ControllerReady, SpiPadsLow, SpiPadsHigh, MisoSeen, MisoBytes;
     ULONG TlmmSavedControl[4], TlmmSavedIo[4];
 } NxDeviceContext;
 enum { STATUS_SUCCESS=0, STATUS_IO_TIMEOUT=-1, STATUS_IO_DEVICE_ERROR=-2,
@@ -56,6 +57,9 @@ static ULONGLONG last_edge;
 
 static ULONG get(volatile ULONG *a)
 {
+    if (checking && (a == &IO(1) || a == &IO(2) || a == &IO(3))) {
+        return *a | ((*a >> 1) & 1u);
+    }
     if (checking && a == &IO(0)) {
         assert(receiving && (IO(2)&2) && !(IO(3)&2));
         assert(edges == samples + 1 && ticks >= last_edge + 10);
@@ -136,7 +140,7 @@ int main(void)
     assert(NxGeniRead(&c,result,0)==STATUS_INVALID_PARAMETER);
     assert(NxGeniWrite(&c,stream,4100)==STATUS_INVALID_PARAMETER);
     checking=1;
-    unsigned lengths[]={1,3,4,27,64,256,4099};
+    unsigned lengths[]={1,3,4,27,54,64,256,4099};
     for (unsigned i=0; i<sizeof(lengths)/sizeof(lengths[0]); ++i) {
         unsigned n=lengths[i];
         for (receiving=0;receiving<2;receiving++) {
@@ -148,6 +152,19 @@ int main(void)
             } else assert(NxGeniWrite(&c,stream,n)==0 && !samples);
             assert(pulses==1 && edges==8*n && IO(3)==2 && IO(2)==0 && IO(1)==2);
         }
+    }
+    assert(c.MisoSeen==3u && c.MisoBytes==4508u);
+    assert(c.SpiPadsLow==0xCu && c.SpiPadsHigh==0xEu);
+    stream[0]=0;
+    edges=samples=pulses=receiving=0;
+    assert(NxGeniWrite(&c,stream,1)==0 && c.SpiPadsLow==0xEu);
+    c.MisoSeen=c.MisoBytes=0;
+    for (unsigned v=0; v<2; ++v) {
+        edges=samples=pulses=0;
+        receiving=1;
+        stream[0]=v ? 0xFFu : 0u;
+        assert(NxGeniRead(&c,result,1)==0 && c.MisoSeen==1u+v && c.MisoBytes==1u);
+        c.MisoSeen=c.MisoBytes=0;
     }
     edges=samples=pulses=receiving=0;
     timeout=1;

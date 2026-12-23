@@ -498,9 +498,27 @@ NxTlmmConfigureSpiPins(_Inout_ NxDeviceContext *Context)
         NxTlmmRestoreSpiPins(Context);
         return STATUS_DEVICE_HARDWARE_ERROR;
     }
+    Context->SpiPadsLow = Context->SpiPadsHigh = 0u;
+    Context->MisoSeen = Context->MisoBytes = 0u;
     Context->SoftSpiActive = TRUE;
     NxDiagValue(Context, L"NXSoftStage", 5u);
     return STATUS_SUCCESS;
+}
+
+/* Read input bits on the first bit of each startup transaction. A pad
+ * sample is supporting evidence only, never a reason to drive MISO. */
+static void
+NxSampleSpiOutputs(NxDeviceContext *Context)
+{
+    ULONG pin;
+    for (pin = NxMosi; pin <= NxSelect; ++pin) {
+        ULONG value = READ_REGISTER_ULONG(NxPinRegister(Context, pin, NX_TLMM_IO_OFFSET));
+        if (value & 1u) {
+            Context->SpiPadsHigh |= 1u << pin;
+        } else {
+            Context->SpiPadsLow |= 1u << pin;
+        }
+    }
 }
 
 /* Mode 0, MSB first. One active-low CS pulse per TouchComm bus operation,
@@ -512,6 +530,8 @@ NxSoftTransfer(NxDeviceContext *Context, const uint8_t *Tx, uint8_t *Rx, size_t 
     size_t i;
     ULONGLONG started;
     NTSTATUS status = STATUS_SUCCESS;
+    BOOLEAN probe = !Context->ControllerReady &&
+                    (Context->SpiPadsLow != 0xEu || Context->SpiPadsHigh != 0xEu);
     if (!Context->SoftSpiActive || (Tx == NULL) == (Rx == NULL) ||
         Length == 0u || Length > SYNA_TCM_MAX_PAYLOAD_SIZE + 3u) {
         return STATUS_INVALID_PARAMETER;
@@ -529,22 +549,36 @@ NxSoftTransfer(NxDeviceContext *Context, const uint8_t *Tx, uint8_t *Rx, size_t 
         for (bit = 0x80u; bit != 0u; bit >>= 1) {
             NxSetLine(Context, NxMosi, value & bit);
             KeStallExecutionProcessor(1u);
+            if (probe && i == 0u && bit == 0x80u) {
+                NxSampleSpiOutputs(Context);
+            }
             NxSetLine(Context, NxClock, 1u);
             KeStallExecutionProcessor(1u);
             if (Rx != NULL) {
                 sample = (sample << 1) |
                          (READ_REGISTER_ULONG(NxPinRegister(Context, NxMiso, NX_TLMM_IO_OFFSET)) & 1u);
             }
+            if (probe && i == 0u && bit == 0x80u) {
+                NxSampleSpiOutputs(Context);
+            }
             NxSetLine(Context, NxClock, 0u);
         }
         if (Rx != NULL) {
             Rx[i] = (uint8_t)sample;
+            if (!Context->ControllerReady) {
+                Context->MisoSeen |= (sample != 0xFFu ? 1u : 0u) |
+                                     (sample != 0u ? 2u : 0u);
+                ++Context->MisoBytes;
+            }
         }
     }
     KeStallExecutionProcessor(1u);
     NxSetLine(Context, NxSelect, 1u);
     NxSetLine(Context, NxMosi, 1u);
     KeStallExecutionProcessor(1u);
+    if (probe) {
+        NxSampleSpiOutputs(Context);
+    }
     return status;
 }
 

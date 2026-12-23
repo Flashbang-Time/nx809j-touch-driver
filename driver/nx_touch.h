@@ -60,6 +60,10 @@ typedef struct NxDeviceContext {
     BOOLEAN DiagFirstSubmit;
     ULONG Polls, IrqReads, BusErrors, TouchFrames, ParseErrors, ContactFrames;
     ULONG LastHeader, LastBusError, LastParseError, LastHidStatus, LastContact;
+    ULONG LastHidXY, Releases;
+    volatile LONG FeatureReads;
+    BOOLEAN MouseMode;
+    SynaPointerState Pointer;
     ULONGLONG NextSnapshot;
     BOOLEAN SavedPins;
     ULONG SavedResetControl, SavedResetOutput, SavedIrqControl;
@@ -82,6 +86,8 @@ typedef struct NxDeviceContext {
     PUCHAR SpiPinBase;
     BOOLEAN PollingId;
     BOOLEAN SoftSpiActive;
+    ULONG SpiPadsLow, SpiPadsHigh, MisoSeen, MisoBytes;
+    ULONG ResetLowIo, ResetHighIo, IrqSeen, MisoIdle;
     ULONG SpiPinsTouched;
     ULONG TlmmSavedControl[4];
     ULONG TlmmSavedIo[4];
@@ -125,7 +131,10 @@ NTSTATUS NxBusRead(_In_ NxDeviceContext *Context,
                    _Out_writes_bytes_(Length) uint8_t *Buffer,
                    _In_ size_t Length);
 NTSTATUS NxSetResetPin(_In_ NxDeviceContext *Context, _In_ BOOLEAN High);
-void NxConfigurePollingPins(_In_ NxDeviceContext *Context);
+NTSTATUS NxConfigurePollingPins(_In_ NxDeviceContext *Context);
+void NxWaitAfterReset(_In_ NxDeviceContext *Context, _In_ ULONG Milliseconds);
+NTSTATUS NxReadStartupMessage(_In_ NxDeviceContext *Context,
+                              _Out_ SynaTcmMessage *Message);
 void NxRestorePollingPins(_In_ NxDeviceContext *Context);
 BOOLEAN NxPollIrqAsserted(_In_ NxDeviceContext *Context);
 NTSTATUS NxReadWireMessage(_In_ NxDeviceContext *Context,

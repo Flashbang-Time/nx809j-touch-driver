@@ -45,6 +45,77 @@ SynaHidBuildTouchReport(const SynaTouchFrame *frame,
     report->contact_count = destination_index;
 }
 
+/* App info declares inclusive sensor bounds, independent of screen pixels.
+ * The parser retains the raw samples for diagnostics. Clamp before multiplying.
+ * Even 65535 * 2687 + 32767 fits in uint32_t. */
+static uint16_t
+SynaMapAxis(uint16_t value, uint16_t maximum, uint16_t logical)
+{
+    if (maximum == 0u) {
+        return SynaClamp16(value, logical);
+    }
+    return (uint16_t)(((uint32_t)SynaClamp16(value, maximum) * logical +
+                       maximum / 2u) / maximum);
+}
+
+void
+SynaHidMapPanel(const SynaTouchFrame *frame,
+                const SynaApplicationInfo *panel,
+                NxHidTouchReport *report)
+{
+    uint8_t i;
+    SynaHidBuildTouchReport(frame, UINT16_MAX, UINT16_MAX, report);
+    for (i = 0; i < report->contact_count; ++i) {
+        NxHidContact *point = &report->contacts[i];
+        point->x = SynaMapAxis(point->x, panel->max_x, NX809J_LOGICAL_MAX_X);
+        point->y = SynaMapAxis(point->y, panel->max_y, NX809J_LOGICAL_MAX_Y);
+    }
+}
+
+/* One drag belongs to one finger. If it leaves while another remains,
+ * release at its last position and wait for an empty frame. The caller
+ * commits button state only after the HID submission succeeds. */
+int
+SynaHidMouseStep(SynaPointerState *state, const NxHidTouchReport *active,
+                 NxHidMouseReport *report)
+{
+    const NxHidContact *point = NULL;
+    uint8_t i;
+    if (active->contact_count > SYNA_TCM_MAX_CONTACTS) {
+        return 0;
+    }
+    if (!active->contact_count) {
+        state->wait_for_lift = 0;
+    }
+    if (state->wait_for_lift) {
+        return 0;
+    }
+    for (i = 0; i < active->contact_count; ++i) {
+        const NxHidContact *candidate = &active->contacts[i];
+        if ((candidate->flags & NX_TOUCH_FLAG_TIP_SWITCH) &&
+            (!state->pressed || state->id == candidate->contact_id)) {
+            point = candidate;
+            break;
+        }
+    }
+    if (point) {
+        state->pressed = 1;
+        state->id = point->contact_id;
+        state->x = point->x;
+        state->y = point->y;
+    } else if (state->pressed) {
+        state->pressed = 0;
+        state->wait_for_lift = active->contact_count != 0;
+    } else {
+        return 0;
+    }
+    report->report_id = NX809J_MOUSE_REPORT_ID;
+    report->buttons = state->pressed;
+    report->x = SynaMapAxis(state->x, NX809J_LOGICAL_MAX_X, 32767u);
+    report->y = SynaMapAxis(state->y, NX809J_LOGICAL_MAX_Y, 32767u);
+    return 1;
+}
+
 void
 SynaHidAppendReleases(const NxHidTouchReport *previous, NxHidTouchReport *report)
 {

@@ -34,7 +34,7 @@ typedef struct {
     size_t ReportConfigLength;
     SynaIdentification Identification;
     SynaApplicationInfo ApplicationInfo;
-    int ControllerReady, DiagFirstReport, DiagFirstSubmit, PollingMode;
+    int ControllerReady, DiagFirstReport, DiagFirstSubmit, PollingMode, SoftSpiActive;
     ULONG LastHeader;
     ULONG LastHidStatus, TouchFrames, ParseErrors, ContactFrames, LastContact, LastParseError;
 } NxDeviceContext;
@@ -73,6 +73,17 @@ static NTSTATUS NxVhfSubmitFrame(NxDeviceContext *ctx, const SynaTouchFrame *fra
     return 0;
 }
 void NxProcessMessage(NxDeviceContext *, const SynaTcmMessage *);
+static unsigned startup_reads;
+static NTSTATUS NxReadStartupMessage(NxDeviceContext *ctx, SynaTcmMessage *out)
+{
+    ++startup_reads;
+    return NxReadWireMessage(ctx, out);
+}
+static void NxWaitAfterReset(NxDeviceContext *ctx, ULONG ms)
+{
+    assert(ctx->SoftSpiActive && ms == 80);
+    NxDelayMilliseconds(ms);
+}
 #include "../driver/controller.c"
 
 int main(void)
@@ -88,7 +99,8 @@ int main(void)
     queue(SYNA_STATUS_OK, SynaNx809jStockReportConfig, SynaNx809jStockReportConfigLength);
     queue(SYNA_STATUS_OK, NULL, 0);
     queue(SYNA_STATUS_NOT_IMPLEMENTED, NULL, 0); /* optional rezero */
-    assert(NxControllerStart(&ctx) == 0 && ctx.ControllerReady && !locked);
+    ctx.SoftSpiActive = 1;
+    assert(NxControllerStart(&ctx) == 0 && ctx.ControllerReady && !locked && startup_reads == 1);
     assert(writes == 5 && commands[0] == SYNA_CMD_IDENTIFY && commands[3] == SYNA_CMD_ENABLE_REPORT);
     touch[15] = 1; touch[16] = 0x11; touch[17] = 11; touch[19] = 15;
     SynaTcmMessage m = {SYNA_REPORT_TOUCH, touch, sizeof(touch), 0};
