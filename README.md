@@ -4,10 +4,6 @@ An experimental Windows ARM64 touchscreen driver for the **RedMagic 11 Pro (NX80
 
 Single-finger input worked on the NX809J in Windows PE with UEFI 0.5.6 and the 0.5.7 mouse-mode test package. Native multitouch and input in a full Windows 11 installation remain unverified.
 
-## Native touch 0.5.8
-
-The Windows 11 test build defaults to native touch. It retries failed reports on the polling device and tracks peak contact count. Touch Check shows simultaneous Windows pointers and independent trails. The ten-contact test uses a simulated HID sink. Phone validation is pending.
-
 ## Where things stand
 
 With UEFI 0.5.6 and driver 0.5.1 the phone returned a Synaptics ID, reached stage `0x64`, started the HID device and submitted contact reports. The console showed changing counters, but there was no visible response to tapping or dragging.
@@ -16,7 +12,7 @@ One raw Y coordinate exceeded the HID range by more than five times. The old cod
 
 The standard INF selects native touch. The 0.5.7 WinPE test INF selects one-finger mouse mode for ZTE0002. In an ARM64 WinPE VM, the native device started and answered the maximum-contact request, but the test window received no touch events during simulated drags and taps. Mouse mode sends absolute positions, a left press and a release through a separate HID descriptor. Only one descriptor is active at a time.
 
-The tested setup needs UEFI to power the controller and select local control on GPIO48â€“51. On this phone SE19 has its FIFO disabled, so the driver uses GPIO SPI through the ZTE0002 resources.
+The tested setup needs UEFI to power the controller and select local control on GPIO48. On this phone SE19 has its FIFO disabled, so the driver uses GPIO SPI through the ZTE0002 resources.
 
 ## What is here
 
