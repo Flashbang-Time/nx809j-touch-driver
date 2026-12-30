@@ -90,6 +90,9 @@ static UCHAR NxMouseReportDescriptor[] = {
     0x75, 0x10, 0x95, 0x02, 0x81, 0x02,
     0xC0, 0xC0
 };
+C_ASSERT(SYNA_TCM_MAX_CONTACTS == 10);
+C_ASSERT(sizeof(NxHidTouchReport) == 64);
+C_ASSERT(sizeof(NxHidMaximumCountReport) == 2);
 C_ASSERT(sizeof(NxHidMouseReport) == 6);
 
 NTSTATUS
@@ -165,7 +168,6 @@ NxVhfSubmitFrame(_In_ NxDeviceContext *Context,
 {
     HID_XFER_PACKET packet;
     NxHidTouchReport active;
-    NxHidTouchReport report;
     NTSTATUS status;
 
     if (Context->VhfHandle == NULL) {
@@ -192,6 +194,23 @@ NxVhfSubmitFrame(_In_ NxDeviceContext *Context,
         }
         return status;
     }
+    Context->PendingTouch = active;
+    Context->RetryTouch = FALSE;
+    return NxVhfRetryTouch(Context);
+}
+
+/* IoLock serializes polling. Keep only the uncommitted active contacts.
+ * Recompute lift records from the last successful report on each attempt. */
+NTSTATUS
+NxVhfRetryTouch(_In_ NxDeviceContext *Context)
+{
+    HID_XFER_PACKET packet;
+    NxHidTouchReport active = Context->PendingTouch;
+    NxHidTouchReport report;
+    NTSTATUS status;
+    if (Context->RetryTouch) {
+        ++Context->TouchRetries;
+    }
     active.scan_time = (uint16_t)(KeQueryInterruptTime() / 1000u);
     report = active;
     SynaHidAppendReleases(&Context->LastTouchReport, &report);
@@ -200,11 +219,19 @@ NxVhfSubmitFrame(_In_ NxDeviceContext *Context,
     packet.reportId = NX809J_TOUCH_REPORT_ID;
     status = VhfReadReportSubmit(Context->VhfHandle, &packet);
     if (NT_SUCCESS(status)) {
+        Context->RetryTouch = FALSE;
+        ++Context->TouchSubmits;
+        if (active.contact_count > Context->PeakTips) {
+            Context->PeakTips = active.contact_count;
+        }
         if (active.contact_count) {
             Context->LastHidXY = ((ULONG)active.contacts[0].x << 16) | active.contacts[0].y;
         }
         Context->Releases += report.contact_count - active.contact_count;
         Context->LastTouchReport = active;
+    } else {
+        ++Context->TouchFailures;
+        Context->RetryTouch = Context->PollingMode;
     }
     return status;
 }

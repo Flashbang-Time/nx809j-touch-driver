@@ -203,6 +203,7 @@ NxGetControllerInformation(_In_ NxDeviceContext *Context)
         NxDiagValue(Context, L"NXAppStatus", Context->ApplicationInfo.status);
         switch (Context->ApplicationInfo.status) {
         case 0: /* Ready */
+            NxDiagValue(Context, L"NXPanelContacts", Context->ApplicationInfo.max_objects);
             NxDiagValue(Context, L"NXRawMax",
                         ((ULONG)Context->ApplicationInfo.max_x << 16) |
                         Context->ApplicationInfo.max_y);

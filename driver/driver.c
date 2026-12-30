@@ -222,7 +222,7 @@ DriverEntry(_In_ PDRIVER_OBJECT DriverObject,
     status = WdfDriverCreate(DriverObject, RegistryPath,
                              WDF_NO_OBJECT_ATTRIBUTES, &config, &driver);
     if (NT_SUCCESS(status)) {
-        NxDriverValue(driver, L"NXEntry", 7u);
+        NxDriverValue(driver, L"NXEntry", 8u);
     }
     return status;
 }
@@ -262,7 +262,7 @@ NxEvtDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT DeviceInit)
     NxSelectHardwareMode(device, context);
     context->MouseMode = context->PollingId && NxUseMouseMode(device);
     NxDiagValue(context, L"NXMouseMode", context->MouseMode);
-    NxDiagValue(context, L"NXDiagnosticVersion", 7u);
+    NxDiagValue(context, L"NXDiagnosticVersion", 8u);
     NxDiagValue(context, L"NXPollingMode", context->PollingMode);
     NxDiagStage(context, 1u, STATUS_SUCCESS);
 
@@ -569,6 +569,15 @@ NxEvtPollTimer(_In_ WDFTIMER Timer)
     WdfWaitLockAcquire(context->IoLock, NULL);
     if (context->Powered && context->ControllerReady) {
         ++context->Polls;
+        /* Retry before reading a new frame, even when lift cleared the IRQ. */
+        if (context->RetryTouch) {
+            context->LastHidStatus = (ULONG)NxVhfRetryTouch(context);
+            if (context->RetryTouch) {
+                /* Back off but allow newer controller state to supersede
+                 * a repeatedly rejected report rather than stall SPI. */
+                delay = 40u;
+            }
+        }
         for (i = 0; i < 4u && NxPollIrqAsserted(context); ++i) {
             SynaTcmMessage message;
             NTSTATUS status;
@@ -581,6 +590,7 @@ NxEvtPollTimer(_In_ WDFTIMER Timer)
                 break;
             }
             NxProcessMessage(context, &message);
+            if (context->RetryTouch) { break; }
         }
         /* Never write the registry per finger, interrupt or SPI transaction. */
         if (KeQueryInterruptTime() >= context->NextSnapshot) {
@@ -598,6 +608,10 @@ NxEvtPollTimer(_In_ WDFTIMER Timer)
             NxDiagValue(context, L"NXHidXY", context->LastHidXY);
             NxDiagValue(context, L"NXActive", context->MouseMode ?
                         context->Pointer.pressed : context->LastTouchReport.contact_count);
+            NxDiagValue(context, L"NXPeakTips", context->PeakTips);
+            NxDiagValue(context, L"NXTouchSubmits", context->TouchSubmits);
+            NxDiagValue(context, L"NXTouchFailures", context->TouchFailures);
+            NxDiagValue(context, L"NXTouchRetries", context->TouchRetries);
             NxDiagValue(context, L"NXReleases", context->Releases);
             NxDiagValue(context, L"NXFeatures", (ULONG)context->FeatureReads);
             if (context->DiagFirstSubmit) {

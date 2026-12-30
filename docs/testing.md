@@ -10,6 +10,12 @@ Keep changes on the phone's PE media or development installation; do not acciden
 
 The existing NX809J deployment setup imports its package certificate at startup. That helper and its certificate are not shipped here: a fresh build needs its own matching signing/deployment setup.
 
+## Native ten-contact test in Windows 11
+
+Use the 0.5.8 native package with MouseMode 0. Keep the 0.5.7 mouse PE for recovery. In Touch Check, hold two, five and ten contacts. Lift alternating fingers and replace them before releasing all. Live should return to zero. Peak counts simultaneous Windows touch pointers. Driver shows the maximum active tips submitted successfully to VHF, excluding lift records. Mouse input is counted separately.
+
+NXPanelContacts records the panel limit. NXPeakTips and NXTouchSubmits track successful submissions. NXTouchFailures and NXTouchRetries track rejected submissions and polling retries. A successful submission alone cannot confirm Windows received a touch event.
+
 ## WinPE input mode
 
 The source INF sets the driver parameter `MouseMode` to 0 for native touch. For the 0.5.7 PE package change the final DWORD on that line to 1 **before** creating and signing the catalog. This affects the ZTE0002 polling device only. A missing setting selects native touch. Mode 1 publishes one absolute mouse, PID 8092. It follows the original contact ID until lift, releases there and waits for all other fingers to lift before a new drag. Native touch uses PID 8091. A boot uses only one of these devices.
@@ -30,7 +36,7 @@ The diagnostic build writes best-effort DWORDs below:
 HKLM\SYSTEM\CurrentControlSet\Services\NxSynaTouch\Parameters
 ```
 
-In 0.5.7 the package and entry markers are both 7. `NXAdd` records entry into device creation. Look at PnP status first if these are missing. `NXStage` and `NXStatus` track startup and NTSTATUS. Registry output displays DWORDs in hexadecimal.
+In 0.5.8 the package and entry markers are both 8. `NXAdd` records entry into device creation. Look at PnP status first if these are missing. `NXStage` and `NXStatus` track startup and NTSTATUS. Registry output displays DWORDs in hexadecimal.
 
 | NXStage (hex) | Meaning |
 | --- | --- |

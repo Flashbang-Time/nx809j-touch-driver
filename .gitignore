@@ -22,3 +22,5 @@ tests/controller_tests.exe
 .env
 .env.*
 __pycache__/
+tests/hid_tests
+tests/hid_tests.exe

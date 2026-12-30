@@ -104,6 +104,9 @@ typedef struct NxDeviceContext {
     SynaIdentification Identification;
     SynaApplicationInfo ApplicationInfo;
     NxHidTouchReport LastTouchReport;
+    NxHidTouchReport PendingTouch;
+    BOOLEAN RetryTouch;
+    ULONG PeakTips, TouchSubmits, TouchFailures, TouchRetries;
 } NxDeviceContext;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(NxDeviceContext, NxGetDeviceContext)
@@ -167,6 +170,7 @@ NTSTATUS NxVhfCreate(_In_ NxDeviceContext *Context);
 void NxVhfDelete(_In_ NxDeviceContext *Context);
 NTSTATUS NxVhfSubmitFrame(_In_ NxDeviceContext *Context,
                           _In_ const SynaTouchFrame *Frame);
+NTSTATUS NxVhfRetryTouch(_In_ NxDeviceContext *Context);
 NTSTATUS NxVhfSubmitRelease(_In_ NxDeviceContext *Context);
 
 #endif

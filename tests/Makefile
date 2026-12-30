@@ -10,10 +10,14 @@ controller_tests: controller_tests.c ../driver/controller.c ../protocol/syna_tcm
 gpio_tests: gpio_tests.c ../driver/geni.c
 	$(CC) $(CFLAGS) gpio_tests.c -o $@
 
-test: protocol_tests controller_tests gpio_tests
+hid_tests: hid_tests.c ../driver/hid.c ../protocol/syna_tcm.c ../protocol/syna_hid.c
+	$(CC) $(CFLAGS) -I../protocol hid_tests.c ../protocol/syna_tcm.c ../protocol/syna_hid.c -o $@
+
+test: hid_tests protocol_tests controller_tests gpio_tests
 	./protocol_tests
 	./controller_tests
 	./gpio_tests
+	./hid_tests
 
 clean:
-	rm -f protocol_tests controller_tests gpio_tests
+	rm -f hid_tests protocol_tests controller_tests gpio_tests

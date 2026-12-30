@@ -3,7 +3,7 @@ Signature="$WINDOWS NT$"
 Class=System
 ClassGuid={4d36e97d-e325-11ce-bfc1-08002be10318}
 Provider=%Provider%
-DriverVer=12/20/2026,0.5.7.0
+DriverVer=12/24/2026,0.5.8.0
 CatalogFile=NxSynaTouch.cat
 PnpLockdown=1
 
@@ -59,7 +59,7 @@ ServiceBinary=%13%\NxSynaTouch.sys
 AddReg=DriverParameters
 
 [DriverParameters]
-HKR,Parameters,"NXPackage",0x00010001,7
+HKR,Parameters,"NXPackage",0x00010001,8
 HKR,Parameters,"MouseMode",0x00010001,0
 
 [Install.NT.Wdf]
